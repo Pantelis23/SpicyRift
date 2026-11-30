@@ -1,8 +1,9 @@
-# Compiled binaries
+# Compiled binaries & release archives
 spicy_player
 spicy_player.exe
 spicy_player.krbo
 build/
+dist/
 *.o
 *.obj
 
