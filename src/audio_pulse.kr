@@ -1,0 +1,350 @@
+// src/audio_pulse.kr -- Pure KernRift PulseAudio Native Protocol Client (PipeWire-pulse)
+// Zero libpulse, zero libc, zero dlopen: talks directly over Linux AF_UNIX syscalls
+// (`syscall_raw`) to $XDG_RUNTIME_DIR/pulse/native (e.g. /run/user/1000/pulse/native).
+// Strict W^X (zero writable statics): all state lives in caller-owned 8 KiB `au` buffer.
+//
+// Workspace Layout (`au`: 8192 bytes):
+//   0x0000: fd (i64, -1 if closed)
+//   0x0008: stream_channel (u64)
+//   0x0010: avail_bytes (i64, credit from PA_COMMAND_REQUEST / initial reply)
+//   0x0018: tx_len (u64)
+//   0x0020: sockaddr_un (112 bytes)
+//   0x0100: tx_buf (2048 bytes)
+//   0x0900: rx_buf (4096 bytes)
+//   0x1900: pollfd (16 bytes)
+
+// Linux x86_64 syscall numbers
+//   read=0, write=1, close=3, poll=7, socket=41, connect=42
+
+fn pa_read_exact(i64 fd, u64 buf, u64 n) -> i64 {
+    u64 done = 0
+    while done < n {
+        i64 r = syscall_raw(0, fd, buf + done, n - done, 0, 0, 0)
+        if r <= 0 { return 0 - 1 }
+        done = done + r
+    }
+    return done
+}
+
+fn pa_write_exact(i64 fd, u64 buf, u64 n) -> i64 {
+    u64 done = 0
+    while done < n {
+        i64 w = syscall_raw(1, fd, buf + done, n - done, 0, 0, 0)
+        if w <= 0 { return 0 - 1 }
+        done = done + w
+    }
+    return done
+}
+
+fn pa_put_be32(u64 p, u64 v) {
+    store8(p + 0, (v >> 24) & 255)
+    store8(p + 1, (v >> 16) & 255)
+    store8(p + 2, (v >> 8) & 255)
+    store8(p + 3, v & 255)
+}
+
+fn pa_get_be32(u64 p) -> u64 {
+    return (load8(p + 0) << 24) | (load8(p + 1) << 16) | (load8(p + 2) << 8) | load8(p + 3)
+}
+
+// Tagstruct builder into au + 0x100 (starting at offset 20 to leave room for 20-byte frame hdr)
+fn ts_reset(u64 au) { store64(au + 0x18, 20) }
+
+fn ts_u8(u64 au, u64 b) {
+    u64 pos = load64(au + 0x18)
+    store8(au + 0x100 + pos, b & 255)
+    store64(au + 0x18, pos + 1)
+}
+
+fn ts_u32(u64 au, u64 v) {
+    ts_u8(au, 0x4C) // 'L'
+    u64 pos = load64(au + 0x18)
+    pa_put_be32(au + 0x100 + pos, v)
+    store64(au + 0x18, pos + 4)
+}
+
+fn ts_bool(u64 au, u64 b) {
+    if b != 0 { ts_u8(au, 0x31) } else { ts_u8(au, 0x30) } // '1' or '0'
+}
+
+fn ts_str_null(u64 au) { ts_u8(au, 0x4E) } // 'N'
+
+fn ts_str(u64 au, u64 s) {
+    ts_u8(au, 0x74) // 't'
+    u64 i = 0
+    while i < 256 {
+        u64 c = load8(s + i)
+        ts_u8(au, c)
+        if c == 0 { break }
+        i = i + 1
+    }
+}
+
+fn ts_arb_zeros(u64 au, u64 n) {
+    ts_u8(au, 0x78) // 'x'
+    u64 pos = load64(au + 0x18)
+    pa_put_be32(au + 0x100 + pos, n)
+    pos = pos + 4
+    u64 i = 0
+    while i < n {
+        store8(au + 0x100 + pos + i, 0)
+        i = i + 1
+    }
+    store64(au + 0x18, pos + n)
+}
+
+fn ts_proplist_kv(u64 au, u64 k, u64 v) {
+    ts_u8(au, 0x50) // 'P'
+    ts_str(au, k)
+    // Length including trailing NUL
+    u64 vlen = 0
+    while vlen < 255 && load8(v + vlen) != 0 { vlen = vlen + 1 }
+    vlen = vlen + 1
+    ts_u32(au, vlen)
+    ts_u8(au, 0x78) // 'x'
+    u64 pos = load64(au + 0x18)
+    pa_put_be32(au + 0x100 + pos, vlen)
+    pos = pos + 4
+    u64 i = 0
+    while i < vlen {
+        store8(au + 0x100 + pos + i, load8(v + i))
+        i = i + 1
+    }
+    store64(au + 0x18, pos + vlen)
+    ts_str_null(au) // end of proplist
+}
+
+fn pa_send_ctrl(u64 au) -> i64 {
+    i64 fd = load64(au + 0x00)
+    u64 total = load64(au + 0x18)
+    u64 payload_len = total - 20
+    u64 hdr = au + 0x100
+    pa_put_be32(hdr + 0, payload_len)
+    pa_put_be32(hdr + 4, 0xFFFFFFFF) // control channel
+    pa_put_be32(hdr + 8, 0)
+    pa_put_be32(hdr + 12, 0)
+    pa_put_be32(hdr + 16, 0)
+    return pa_write_exact(fd, hdr, total)
+}
+
+// Read one packet from server; returns payload length (>=0) or -1 on error
+fn pa_recv_pkt(u64 au) -> i64 {
+    i64 fd = load64(au + 0x00)
+    u64 rx = au + 0x900
+    if pa_read_exact(fd, rx, 20) < 0 { return 0 - 1 }
+    u64 plen = pa_get_be32(rx + 0)
+    if plen > 4000 {
+        // Drain oversized packet in chunks
+        u64 rem = plen
+        while rem > 0 {
+            u64 c = rem
+            if c > 4000 { c = 4000 }
+            if pa_read_exact(fd, rx + 20, c) < 0 { return 0 - 1 }
+            rem = rem - c
+        }
+        return 0
+    }
+    if plen > 0 {
+        if pa_read_exact(fd, rx + 20, plen) < 0 { return 0 - 1 }
+    }
+    return plen
+}
+
+// Handle any pending server control packets (especially PA_COMMAND_REQUEST = 61)
+fn pa_drain_events(u64 au, i64 timeout_ms) -> i64 {
+    i64 fd = load64(au + 0x00)
+    if fd < 0 { return 0 - 1 }
+    u64 pfd = au + 0x1900
+    while 1 == 1 {
+        store32(pfd + 0, fd)
+        store16(pfd + 4, 1) // POLLIN
+        store16(pfd + 6, 0)
+        i64 pr = syscall_raw(7, pfd, 1, timeout_ms, 0, 0, 0)
+        if pr <= 0 { return 0 }
+        timeout_ms = 0
+        i64 plen = pa_recv_pkt(au)
+        if plen < 0 { return 0 - 1 }
+        if plen >= 10 {
+            u64 rx = au + 0x900 + 20
+            // Expect 'L' cmd, 'L' tag
+            if load8(rx) == 0x4C {
+                u64 cmd = pa_get_be32(rx + 1)
+                if cmd == 61 && plen >= 20 {
+                    // PA_COMMAND_REQUEST: 'L' 61, 'L' tag, 'L' channel, 'L' req_bytes
+                    u64 req = pa_get_be32(rx + 16)
+                    i64 cur = load64(au + 0x10)
+                    store64(au + 0x10, cur + req)
+                }
+            }
+        }
+    }
+    return 0
+}
+
+// Wait for PA_COMMAND_REPLY (cmd == 2) matching `want_tag`
+fn pa_wait_reply(u64 au, u64 want_tag) -> i64 {
+    u64 tries = 0
+    while tries < 32 {
+        i64 plen = pa_recv_pkt(au)
+        if plen < 0 { return 0 - 1 }
+        if plen >= 10 {
+            u64 rx = au + 0x900 + 20
+            if load8(rx) == 0x4C {
+                u64 cmd = pa_get_be32(rx + 1)
+                u64 tag = pa_get_be32(rx + 6)
+                if cmd == 2 && tag == want_tag { return plen }
+                if cmd == 0 && tag == want_tag { return 0 - 2 } // PA_COMMAND_ERROR
+                if cmd == 61 && plen >= 20 {
+                    u64 req = pa_get_be32(rx + 16)
+                    store64(au + 0x10, load64(au + 0x10) + req)
+                }
+            }
+        }
+        tries = tries + 1
+    }
+    return 0 - 1
+}
+
+// ---------------------------------------------------------------------------
+// Exported Pure-KernRift Audio API
+// ---------------------------------------------------------------------------
+fn kr_audio_open(u64 au, u64 sock_path, u64 sample_rate) -> i64 {
+    store64(au + 0x00, 0 - 1)
+    store64(au + 0x08, 0)
+    store64(au + 0x10, 0)
+
+    // socket(AF_UNIX=1, SOCK_STREAM=1, 0)
+    i64 fd = syscall_raw(41, 1, 1, 0, 0, 0, 0)
+    if fd < 0 { return 0 - 1 }
+
+    // Build struct sockaddr_un at au + 0x20: u16 sun_family=1, char sun_path[108]
+    u64 sa = au + 0x20
+    u64 z = 0
+    while z < 112 { store8(sa + z, 0); z = z + 1 }
+    store16(sa, 1) // AF_UNIX
+    u64 plen = 0
+    while plen < 107 {
+        u64 c = load8(sock_path + plen)
+        store8(sa + 2 + plen, c)
+        if c == 0 { break }
+        plen = plen + 1
+    }
+
+    // connect(fd, sa, 2 + plen + 1)
+    i64 cr = syscall_raw(42, fd, sa, 2 + plen + 1, 0, 0, 0)
+    if cr < 0 {
+        syscall_raw(3, fd, 0, 0, 0, 0, 0)
+        return 0 - 2
+    }
+    store64(au + 0x00, fd)
+
+    // 1. PA_COMMAND_AUTH (cmd=8, tag=0, version=13, 256-byte zero cookie)
+    ts_reset(au)
+    ts_u32(au, 8)
+    ts_u32(au, 0)
+    ts_u32(au, 13)
+    ts_arb_zeros(au, 256)
+    if pa_send_ctrl(au) < 0 { return 0 - 3 }
+    if pa_wait_reply(au, 0) < 0 { return 0 - 4 }
+
+    // 2. PA_COMMAND_SET_CLIENT_NAME (cmd=9, tag=1, proplist)
+    ts_reset(au)
+    ts_u32(au, 9)
+    ts_u32(au, 1)
+    ts_proplist_kv(au, "application.name", "SpicyRift")
+    if pa_send_ctrl(au) < 0 { return 0 - 5 }
+    if pa_wait_reply(au, 1) < 0 { return 0 - 6 }
+
+    // 3. PA_COMMAND_CREATE_PLAYBACK_STREAM (cmd=3, tag=2, protocol v15)
+    ts_reset(au)
+    ts_u32(au, 3)
+    ts_u32(au, 2)
+    // sample_spec: 'a', format=3 (S16LE), channels=2, u32 rate
+    ts_u8(au, 0x61)
+    ts_u8(au, 3)
+    ts_u8(au, 2)
+    u64 p = load64(au + 0x18)
+    pa_put_be32(au + 0x100 + p, sample_rate)
+    store64(au + 0x18, p + 4)
+    // channel_map: 'm', channels=2, FL=1, FR=2
+    ts_u8(au, 0x6D)
+    ts_u8(au, 2)
+    ts_u8(au, 1)
+    ts_u8(au, 2)
+    // sink_index = INVALID, sink_name = NULL
+    ts_u32(au, 0xFFFFFFFF)
+    ts_str_null(au)
+    // maxlength, corked=false, tlength, prebuf, minreq, sync_id
+    ts_u32(au, 0xFFFFFFFF)
+    ts_bool(au, 0)
+    ts_u32(au, 16384)
+    ts_u32(au, 4096)
+    ts_u32(au, 4096)
+    ts_u32(au, 0)
+    // cvolume: 'v', channels=2, 65536, 65536
+    ts_u8(au, 0x76)
+    ts_u8(au, 2)
+    p = load64(au + 0x18)
+    pa_put_be32(au + 0x100 + p, 65536)
+    pa_put_be32(au + 0x100 + p + 4, 65536)
+    store64(au + 0x18, p + 8)
+    // v12 flags (7 bools): no_remap..variable_rate = 0
+    ts_bool(au, 0); ts_bool(au, 0); ts_bool(au, 0); ts_bool(au, 0)
+    ts_bool(au, 0); ts_bool(au, 0); ts_bool(au, 0)
+    // v13 flags: start_muted=0, adjust_latency=1, proplist (protocol v13 ends here)
+    ts_bool(au, 0)
+    ts_bool(au, 1)
+    ts_proplist_kv(au, "media.name", "Music")
+
+    if pa_send_ctrl(au) < 0 { return 0 - 7 }
+    i64 rlen = pa_wait_reply(au, 2)
+    if rlen < 25 { return 0 - 8 }
+
+    // Reply layout: 'L' 2, 'L' 2, 'L' channel_id, 'L' stream_idx, 'L' missing_bytes
+    u64 rx = au + 0x900 + 20
+    u64 chan_id = pa_get_be32(rx + 11)
+    u64 req_bytes = pa_get_be32(rx + 21)
+    store64(au + 0x08, chan_id)
+    store64(au + 0x10, req_bytes)
+    return 0
+}
+
+fn kr_audio_write(u64 au, u64 pcm_ptr, u64 byte_len) -> i64 {
+    i64 fd = load64(au + 0x00)
+    if fd < 0 { return 0 - 1 }
+    u64 chan_id = load64(au + 0x08)
+    u64 sent = 0
+    while sent < byte_len {
+        i64 avail = load64(au + 0x10)
+        while avail <= 0 {
+            if pa_drain_events(au, 20) < 0 { return 0 - 1 }
+            avail = load64(au + 0x10)
+        }
+        u64 chunk = byte_len - sent
+        if chunk > avail { chunk = avail }
+        if chunk > 4608 { chunk = 4608 }
+
+        // 20-byte PulseAudio data frame header
+        u64 hdr = au + 0x100
+        pa_put_be32(hdr + 0, chunk)
+        pa_put_be32(hdr + 4, chan_id)
+        pa_put_be32(hdr + 8, 0)
+        pa_put_be32(hdr + 12, 0)
+        pa_put_be32(hdr + 16, 0)
+        if pa_write_exact(fd, hdr, 20) < 0 { return 0 - 1 }
+        if pa_write_exact(fd, pcm_ptr + sent, chunk) < 0 { return 0 - 1 }
+
+        store64(au + 0x10, avail - chunk)
+        sent = sent + chunk
+        pa_drain_events(au, 0)
+    }
+    return sent
+}
+
+fn kr_audio_close(u64 au) {
+    i64 fd = load64(au + 0x00)
+    if fd >= 0 {
+        syscall_raw(3, fd, 0, 0, 0, 0, 0)
+        store64(au + 0x00, 0 - 1)
+    }
+}

@@ -1,0 +1,644 @@
+// src/app_ui.kr -- Pure KernRift Application Loop, Input/Hit-Testing, & UI Renderer
+// Strict W^X (zero writable statics), zero libc.
+// Uses functions from player_core.kr, fb_renderer.kr, and x11_wire.kr imported by main.kr.
+
+// ---------------------------------------------------------------------------
+// Helpers (Fixed-Point Math, String Formatting, Wrappers)
+// ---------------------------------------------------------------------------
+fn ui_sar(i64 v, u64 sh) -> i64 {
+    if v < 0 { return 0 - ((0 - v) >> sh) }
+    return v >> sh
+}
+
+fn ui_abs(i64 v) -> i64 {
+    if v < 0 { return 0 - v }
+    return v
+}
+
+// Parabolic sine approximation for t in 0..65536 (16.16 fp):
+// sin(pi * t) ~= 4 * t * (1 - t), returns 0..65536
+fn ui_sin_peak_fp(u64 t_fp) -> u64 {
+    if t_fp == 0 || t_fp >= 65536 { return 0 }
+    u64 inv = 65536 - t_fp
+    u64 p = (t_fp * inv) >> 14
+    if p > 65536 { p = 65536 }
+    return p
+}
+
+fn ui_put_str(u64 dst, u64 pos, u64 src, u64 max_len) -> u64 {
+    u64 i = 0
+    while i < max_len {
+        u64 c = load8(src + i)
+        if c == 0 { break }
+        store8(dst + pos, c)
+        pos = pos + 1
+        i = i + 1
+    }
+    store8(dst + pos, 0)
+    return pos
+}
+
+fn ui_put_u64(u64 dst, u64 pos, u64 val) -> u64 {
+    if val == 0 {
+        store8(dst + pos, 48)
+        store8(dst + pos + 1, 0)
+        return pos + 1
+    }
+    u64 tmp_base = dst + 220
+    u64 n = 0
+    u64 v = val
+    while v > 0 && n < 20 {
+        store8(tmp_base + n, 48 + (v % 10))
+        v = v / 10
+        n = n + 1
+    }
+    while n > 0 {
+        n = n - 1
+        store8(dst + pos, load8(tmp_base + n))
+        pos = pos + 1
+    }
+    store8(dst + pos, 0)
+    return pos
+}
+
+fn ui_put_time(u64 dst, u64 pos, u64 ms) -> u64 {
+    u64 sec = ms / 1000
+    u64 m = sec / 60
+    u64 s = sec % 60
+    pos = ui_put_u64(dst, pos, m)
+    store8(dst + pos, 58) // ':'
+    pos = pos + 1
+    store8(dst + pos, 48 + (s / 10))
+    store8(dst + pos + 1, 48 + (s % 10))
+    pos = pos + 2
+    store8(dst + pos, 0)
+    return pos
+}
+
+fn ui_rect(u64 ui, i64 rx, i64 ry, i64 rw, i64 rh, u64 rgb) {
+    // Expects alpha already stored at ui + 0x198 or use ui_rect_a
+    u64 rc = ui + 0x160
+    store64(rc + 0,  load64(ui + 0x20))
+    store64(rc + 8,  load64(ui + 0x28))
+    store64(rc + 16, rx)
+    store64(rc + 24, ry)
+    store64(rc + 32, rw)
+    store64(rc + 40, rh)
+    store64(rc + 48, rgb)
+    kr_fb_rect(load64(ui + 0x18), rc)
+}
+
+fn ui_rect_a(u64 ui, i64 rx, i64 ry, i64 rw, i64 rh, u64 rgba) {
+    // rgba = (alpha << 24) | rgb
+    u64 rc = ui + 0x160
+    store64(rc + 0,  load64(ui + 0x20))
+    store64(rc + 8,  load64(ui + 0x28))
+    store64(rc + 16, rx)
+    store64(rc + 24, ry)
+    store64(rc + 32, rw)
+    store64(rc + 40, rh)
+    store64(rc + 48, rgba & 0xFFFFFF)
+    store64(rc + 56, (rgba >> 24) & 255)
+    kr_fb_rect(load64(ui + 0x18), rc)
+}
+
+// Draw text using clip/font/scale/color pre-set in tx_buf (ui + 0x1A0)
+// tx[0]=fw, tx[1]=fh, tx[2]=cw, tx[3]=ch, tx[4]=x, tx[5]=y, tx[6]=sq8, tx[7]=rgb, tx[8]=alpha
+fn ui_text(u64 ui, u64 blob, i64 x, i64 y, u64 sq8_rgba, u64 txt) {
+    // sq8_rgba = (sq8 << 32) | (alpha << 24) | rgb
+    u64 tx = ui + 0x1A0
+    store64(tx + 0,  load64(ui + 0x20))
+    store64(tx + 8,  load64(ui + 0x28))
+    store64(tx + 32, x)
+    store64(tx + 40, y)
+    store64(tx + 48, (sq8_rgba >> 32) & 0xFFFF)
+    store64(tx + 56, sq8_rgba & 0xFFFFFF)
+    store64(tx + 64, (sq8_rgba >> 24) & 255)
+    kr_fb_draw_text(load64(ui + 0x18), tx, blob, txt)
+}
+
+fn ui_set_clip(u64 ui, u64 cw, u64 ch) {
+    u64 tx = ui + 0x1A0
+    store64(tx + 16, cw)
+    store64(tx + 24, ch)
+}
+
+fn ui_emit_flag(u64 ui, u64 bit) {
+    store64(ui + 0xC0, load64(ui + 0xC0) | bit)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Input, Events, MPRIS, & Animation Step (Pure KernRift)
+// ---------------------------------------------------------------------------
+@export
+fn kr_app_step(u64 ui) {
+    u64 st = load64(ui + 0x00)
+    u64 xw = load64(ui + 0x10)
+    store64(ui + 0xC0, 0) // clear out_flags
+
+    // Handle MPRIS command from D-Bus thread
+    u64 mcmd = load64(ui + 0x88)
+    if mcmd != 0 {
+        store64(ui + 0x88, 0)
+        if mcmd == 1 {
+            ui_emit_flag(ui, 4) // TOGGLE_PLAY
+        } else if mcmd == 2 {
+            store64(ui + 0xD8, 1); ui_emit_flag(ui, 8) // PLAY
+        } else if mcmd == 3 {
+            store64(ui + 0xD8, 0); ui_emit_flag(ui, 8) // PAUSE
+        } else if mcmd == 4 {
+            store64(ui + 0xD8, 2); ui_emit_flag(ui, 8) // STOP
+        } else if mcmd == 5 {
+            store64(ui + 0xA8, 0) // sync_mode = 0
+            kr_queue_next(st)
+            ui_emit_flag(ui, 16) // LOAD_TRACK
+        } else if mcmd == 6 {
+            store64(ui + 0xA8, 0)
+            kr_queue_prev(st)
+            ui_emit_flag(ui, 16)
+        }
+    }
+
+    // Auto-advance on track end
+    if load64(ui + 0x90) != 0 && kr_queue_count(st) > 0 {
+        store64(ui + 0x90, 0)
+        kr_queue_next(st)
+        ui_emit_flag(ui, 16)
+    }
+
+    // Drain X11 events directly via x11_wire.kr
+    u64 ev = ui + 0x100
+    u64 guard = 0
+    while guard < 64 {
+        guard = guard + 1
+        u64 et = kr_x11_poll_event(xw, ev)
+        if et == 0 { break }
+
+        if et == 4 {
+            ui_emit_flag(ui, 1) // QUIT
+            break
+        } else if et == 3 {
+            u64 nw = load64(ev + 8)
+            u64 nh = load64(ev + 16)
+            if nw >= 320 && nh >= 240 && (nw != load64(ui + 0x20) || nh != load64(ui + 0x28)) {
+                store64(ui + 0xC8, nw)
+                store64(ui + 0xD0, nh)
+                ui_emit_flag(ui, 2) // RESIZE
+            }
+        } else if et == 1 {
+            // KeyPress
+            u64 ks = load64(ev + 8)
+            u64 sm = load64(ui + 0xA8)
+            if ks == 0xFF1B {
+                ui_emit_flag(ui, 1) // Escape -> QUIT
+            } else if ks == 0x0020 || ks == 0x1008FF14 || ks == 0x1008FF31 {
+                ui_emit_flag(ui, 4) // Space / AudioPlay / AudioPause -> TOGGLE_PLAY
+            } else if ks == 0x1008FF15 {
+                store64(ui + 0xD8, 2); ui_emit_flag(ui, 8) // AudioStop
+            } else if ks == 110 || ks == 78 || ks == 0x1008FF17 {
+                // 'n' / 'N' / AudioNext
+                kr_queue_next(st); ui_emit_flag(ui, 16)
+            } else if ks == 112 || ks == 80 || ks == 0x1008FF16 {
+                // 'p' / 'P' / AudioPrev
+                kr_queue_prev(st); ui_emit_flag(ui, 16)
+            } else if ks == 0xFF53 {
+                // Right -> seek +5000ms
+                store64(ui + 0xE0, load64(ui + 0x48) + 5000); ui_emit_flag(ui, 32)
+            } else if ks == 0xFF51 {
+                // Left -> seek -5000ms
+                i64 target = load64(ui + 0x48) - 5000
+                if target < 0 { target = 0 }
+                store64(ui + 0xE0, target); ui_emit_flag(ui, 32)
+            } else if ks == 0xFF52 {
+                // Up -> vol +5%
+                u64 v = load64(ui + 0x60) + 5
+                if v > 100 { v = 100 }
+                store64(ui + 0xE8, v); ui_emit_flag(ui, 64)
+            } else if ks == 0xFF54 {
+                // Down -> vol -5%
+                i64 v = load64(ui + 0x60) - 5
+                if v < 0 { v = 0 }
+                store64(ui + 0xE8, v); ui_emit_flag(ui, 64)
+            } else if ks == 115 || ks == 83 {
+                // 's' / 'S' -> shuffle
+                kr_queue_toggle_shuffle(st, load64(ui + 0x80))
+            } else if ks == 113 || ks == 81 || ks == 0xFF09 {
+                // 'q' / 'Q' / Tab -> toggle queue
+                store64(ui + 0x98, 1 - load64(ui + 0x98))
+            } else if ks == 91 {
+                // '['
+                kr_queue_move(st, kr_queue_cur_slot(st), 0)
+            } else if ks == 93 {
+                // ']'
+                kr_queue_move(st, kr_queue_cur_slot(st), 1)
+            } else if ks == 108 || ks == 76 {
+                // 'l' / 'L' -> toggle sync mode
+                if sm == 0 && kr_lyrics_count(st) > 0 {
+                    store64(ui + 0xA8, 1)
+                    store64(ui + 0xB0, 0)
+                    store64(ui + 0xE0, 0); ui_emit_flag(ui, 32)
+                    store64(ui + 0xD8, 1); ui_emit_flag(ui, 8)
+                } else if sm != 0 {
+                    store64(ui + 0xA8, 0)
+                    ui_emit_flag(ui, 128) // SAVE_LRC
+                }
+            } else if (ks == 0xFF0D || ks == 0xFF8D) && sm != 0 {
+                // Return / KP_Enter in sync mode
+                u64 lc = kr_lyrics_count(st)
+                u64 si = load64(ui + 0xB0)
+                if si < lc {
+                    kr_lyrics_set_time_ms(st, si, load64(ui + 0x48))
+                    si = si + 1
+                    store64(ui + 0xB0, si)
+                    if si >= lc {
+                        store64(ui + 0xA8, 0)
+                        ui_emit_flag(ui, 128) // SAVE_LRC
+                    }
+                }
+            } else if ks == 0xFF08 && sm != 0 {
+                // BackSpace in sync mode
+                u64 si = load64(ui + 0xB0)
+                if si > 0 { store64(ui + 0xB0, si - 1) }
+            }
+        } else if et == 2 && load64(ev + 8) == 1 {
+            // Left Mouse ButtonPress
+            i64 mx = load64(ev + 16)
+            i64 my = load64(ev + 24)
+            i64 ww = load64(ui + 0x20)
+            i64 wh = load64(ui + 0x28)
+            i64 bar_y = wh - 92
+            i64 q_w = (310 * load64(ui + 0xA0)) >> 16
+            i64 main_w = ww - q_w
+
+            // Top-right queue pill
+            if mx >= main_w - 112 && mx <= main_w - 16 && my >= 14 && my <= 46 {
+                store64(ui + 0x98, 1 - load64(ui + 0x98))
+            }
+
+            // Progress bar scrub
+            i64 pb_w = main_w - 80
+            if pb_w > 0 && mx >= 40 && mx <= 40 + pb_w && my >= bar_y + 4 && my <= bar_y + 32 {
+                u64 dur = load64(ui + 0x50)
+                u64 tgt = ((mx - 40) * dur) / pb_w
+                store64(ui + 0xE0, tgt); ui_emit_flag(ui, 32)
+            }
+
+            // Bottom transport buttons
+            if my >= bar_y + 42 && my <= bar_y + 76 {
+                i64 cx = main_w / 2
+                if mx >= cx - 105 && mx <= cx - 45 {
+                    kr_queue_prev(st); ui_emit_flag(ui, 16)
+                } else if mx >= cx - 35 && mx <= cx + 35 {
+                    ui_emit_flag(ui, 4)
+                } else if mx >= cx + 45 && mx <= cx + 105 {
+                    kr_queue_next(st); ui_emit_flag(ui, 16)
+                } else if mx >= main_w - 190 && mx <= main_w - 110 {
+                    kr_queue_toggle_shuffle(st, load64(ui + 0x80))
+                } else if mx >= main_w - 100 && mx <= main_w - 30 {
+                    store64(ui + 0x98, 1 - load64(ui + 0x98))
+                }
+            }
+
+            // Queue drawer clicks
+            if load64(ui + 0x98) != 0 && mx >= main_w {
+                u64 qc = kr_queue_count(st)
+                u64 s = 0
+                while s < qc {
+                    i64 iy = 78 + s * 44
+                    if my >= iy && my <= iy + 40 {
+                        if mx >= ww - 74 && mx < ww - 44 {
+                            kr_queue_move(st, s, 0)
+                        } else if mx >= ww - 44 && mx < ww - 14 {
+                            kr_queue_move(st, s, 1)
+                        } else {
+                            kr_queue_jump(st, s); ui_emit_flag(ui, 16)
+                        }
+                        break
+                    }
+                    s = s + 1
+                }
+            }
+
+            // Lyric line click-to-seek
+            if mx < main_w && my < bar_y && kr_lyrics_count(st) > 0 {
+                i64 sf_fp = kr_anim_scroll_fp(st)
+                i64 cy = (bar_y * 46) / 100
+                u64 lc = kr_lyrics_count(st)
+                u64 i = 0
+                while i < lc {
+                    i64 dist_fp = (i * 65536) - sf_fp
+                    i64 ly = cy + ui_sar(dist_fp * 56, 16)
+                    if ui_abs(my - (ly - 12)) < 24 {
+                        store64(ui + 0xE0, kr_lyrics_time_ms(st, i))
+                        ui_emit_flag(ui, 32)
+                        break
+                    }
+                    i = i + 1
+                }
+            }
+        }
+    }
+
+    // Smooth queue drawer animation in 16.16 fixed-point
+    u64 dt = load64(ui + 0x78)
+    if dt > 100 { dt = 100 }
+    i64 qt = 0
+    if load64(ui + 0x98) != 0 { qt = 65536 }
+    i64 qa = load64(ui + 0xA0)
+    i64 qdiff = qt - qa
+    i64 qstep = (qdiff * dt * 12) / 1000
+    if qstep == 0 && qdiff != 0 {
+        if qdiff > 0 { qstep = 128 } else { qstep = 0 - 128 }
+    }
+    qa = qa + qstep
+    if ui_abs(qt - qa) < 140 { qa = qt }
+    if qa < 0 { qa = 0 }
+    if qa > 65536 { qa = 65536 }
+    store64(ui + 0xA0, qa)
+
+    // Tick scroll & palette physics
+    kr_anim_tick(st, dt, load64(ui + 0x48))
+}
+
+// ---------------------------------------------------------------------------
+// 2. Active-Line Karaoke Word-by-Word Lift & Glow (Pure KernRift)
+// ---------------------------------------------------------------------------
+fn ui_draw_active_line(u64 ui, i64 x, i64 y, u64 base_q8, u64 line_idx, u64 edge_q8) {
+    if edge_q8 <= 2 { return }
+    u64 st     = load64(ui + 0x00)
+    u64 font32 = load64(ui + 0x40)
+    u64 txt    = kr_lyrics_text(st, line_idx)
+    if txt == 0 || load8(txt) == 0 { return }
+
+    // Split words into ws (ui+0x400) and wl (ui+0x600)
+    u64 ws_arr = ui + 0x400
+    u64 wl_arr = ui + 0x600
+    u64 nw = 0
+    u64 idx = 0
+    while nw < 64 && idx < 256 {
+        while load8(txt + idx) == 32 { idx = idx + 1 }
+        if load8(txt + idx) == 0 { break }
+        store64(ws_arr + nw * 8, idx)
+        u64 l = 0
+        while load8(txt + idx) != 0 && load8(txt + idx) != 32 {
+            idx = idx + 1
+            l = l + 1
+        }
+        store64(wl_arr + nw * 8, l)
+        nw = nw + 1
+    }
+    if nw == 0 { return }
+
+    u64 pos_ms = load64(ui + 0x48)
+    u64 dur_ms = load64(ui + 0x50)
+    u64 eq8    = load64(ui + 0x68)
+    u64 elrc_w = kr_lyrics_word_count(st, line_idx)
+    u64 fb_fp  = kr_lyrics_line_progress_fp(st, line_idx, pos_ms, dur_ms)
+    u64 sp_w   = kr_fb_measure_text(font32, " ", base_q8)
+
+    u64 c0 = kr_palette_rgb(st, 0)
+    u64 gr = 140 + ((((c0 >> 16) & 255) * 115) >> 8)
+    u64 gg = 140 + ((((c0 >> 8) & 255) * 115) >> 8)
+    u64 gb = 140 + (((c0 & 255) * 115) >> 8)
+    u64 glow_rgb = (gr << 16) | (gg << 8) | gb
+
+    u64 wb = ui + 0x300
+    i64 pen_x = x
+    u64 w = 0
+    while w < nw {
+        u64 ws = load64(ws_arr + w * 8)
+        u64 wl = load64(wl_arr + w * 8)
+        if wl > 127 { wl = 127 }
+        u64 k = 0
+        while k < wl {
+            store8(wb + k, load8(txt + ws + k))
+            k = k + 1
+        }
+        store8(wb + wl, 0)
+
+        u64 wp_fp = 0
+        if elrc_w > 0 && w < elrc_w {
+            wp_fp = kr_lyrics_word_progress_fp(st, line_idx, w, pos_ms)
+        } else {
+            i64 v = (fb_fp * nw) - (w * 65536)
+            if v < 0 { v = 0 }
+            if v > 65536 { v = 65536 }
+            wp_fp = v
+        }
+
+        u64 pk_fp = ui_sin_peak_fp(wp_fp)
+        i64 lift = 0 - ((6 * pk_fp + 2 * wp_fp) >> 16)
+        // scale = base_q8 * (1 + 0.075*pk + 0.02*energy)
+        u64 boost_q8 = 256 + ((19 * pk_fp) >> 16) + ((5 * eq8) >> 8)
+        u64 wq8 = (base_q8 * boost_q8) >> 8
+
+        // alpha = (0.34 + 0.66 * wp) * edge
+        u64 a_q8 = 87 + ((168 * wp_fp) >> 16)
+        u64 a = (a_q8 * edge_q8) >> 8
+        if a > 255 { a = 255 }
+
+        if wp_fp > 1300 {
+            // glow alpha = (0.20*wp + 0.36*pk + 0.12*energy) * edge
+            u64 ga_q8 = ((51 * wp_fp + 92 * pk_fp) >> 16) + ((31 * eq8) >> 8)
+            u64 ga = (ga_q8 * edge_q8) >> 8
+            if ga > 200 { ga = 200 }
+            u64 ga2 = (ga * 3) >> 2
+            ui_text(ui, font32, pen_x - 1, y + lift + 1, (wq8 << 32) | (ga << 24) | glow_rgb, wb)
+            ui_text(ui, font32, pen_x + 1, y + lift - 1, (wq8 << 32) | (ga2 << 24) | glow_rgb, wb)
+        }
+        ui_text(ui, font32, pen_x, y + lift, (wq8 << 32) | (a << 24) | 0xFFFFFF, wb)
+        pen_x = pen_x + kr_fb_measure_text(font32, wb, wq8) + sp_w
+        w = w + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Full Frame Renderer (Pure KernRift)
+// ---------------------------------------------------------------------------
+@export
+fn kr_app_render(u64 ui) {
+    u64 st   = load64(ui + 0x00)
+    u64 rscr = load64(ui + 0x08)
+    u64 fb   = load64(ui + 0x18)
+    u64 ww   = load64(ui + 0x20)
+    u64 wh   = load64(ui + 0x28)
+    u64 font16 = load64(ui + 0x30)
+    u64 font24 = load64(ui + 0x38)
+    u64 font32 = load64(ui + 0x40)
+    if fb == 0 || ww == 0 || wh == 0 { return }
+
+    // 1. Animated blurred fluid background
+    u64 cols = ui + 0x140
+    store64(cols + 0,  kr_palette_rgb(st, 0))
+    store64(cols + 8,  kr_palette_rgb(st, 1))
+    store64(cols + 16, kr_palette_rgb(st, 2))
+    u64 te = (load64(ui + 0x70) << 16) | (load64(ui + 0x68) & 0xFFFF)
+    kr_fb_draw_bg(fb, rscr, ww, wh, te, cols)
+
+    u64 qa_fp  = load64(ui + 0xA0)
+    u64 q_w    = (310 * qa_fp) >> 16
+    u64 main_w = ww - q_w
+    u64 bar_y  = wh - 92
+    u64 sbuf   = ui + 0x200
+
+    // 2. Sync-mode banner
+    u64 sync_mode = load64(ui + 0xA8)
+    u64 sync_idx  = load64(ui + 0xB0)
+    if sync_mode != 0 {
+        ui_rect_a(ui, 0, 0, main_w, 34, (215 << 24) | 0x8C28C8)
+        u64 p = ui_put_str(sbuf, 0, "SYNC MODE (", 32)
+        p = ui_put_u64(sbuf, p, sync_idx + 1)
+        p = ui_put_str(sbuf, p, "/", 4)
+        p = ui_put_u64(sbuf, p, kr_lyrics_count(st))
+        ui_put_str(sbuf, p, "): ENTER on beat | Backspace undo | L save .lrc", 80)
+        ui_set_clip(ui, main_w, bar_y)
+        ui_text(ui, font16, 20, 22, (244 << 32) | (255 << 24) | 0xFFFFFF, sbuf)
+    }
+
+    // 3. Spicy Lyrics viewport
+    ui_set_clip(ui, main_w, bar_y)
+    if kr_queue_count(st) == 0 {
+        u64 msg = "Drop .mp3 + .lrc/.txt files into ./tracks/ or pass paths on CLI"
+        u64 tw = kr_fb_measure_text(font24, msg, 256)
+        i64 mx = (main_w - tw) / 2
+        if mx < 16 { mx = 16 }
+        ui_text(ui, font24, mx, bar_y / 2, (256 << 32) | (220 << 24) | 0xE8E4F8, msg)
+    } else if kr_lyrics_count(st) > 0 {
+        i64 sf_fp = kr_anim_scroll_fp(st)
+        i64 act   = kr_anim_active_line(st)
+        if sync_mode != 0 {
+            sf_fp = sync_idx * 65536
+            act   = sync_idx
+        }
+        i64 cy = (bar_y * 46) / 100
+        u64 max_lw = 120
+        if main_w > 180 { max_lw = main_w - 116 }
+
+        u64 lc = kr_lyrics_count(st)
+        u64 i = 0
+        while i < lc {
+            i64 dist_fp = (i * 65536) - sf_fp
+            i64 ly = cy + ui_sar(dist_fp * 56, 16)
+            if ly >= 38 && ly <= bar_y - 18 {
+                u64 line = kr_lyrics_text(st, i)
+                u64 edge_q8 = 256
+                if ly < 110 {
+                    edge_q8 = ((ly - 38) * 256) / 72
+                } else if ly > bar_y - 95 {
+                    edge_q8 = ((bar_y - 18 - ly) * 256) / 77
+                }
+                if edge_q8 > 256 { edge_q8 = 256 }
+
+                if i == act {
+                    u64 bq8 = 286
+                    u64 rw = kr_fb_measure_text(font32, line, (bq8 * 108) / 100)
+                    if rw > max_lw && rw > 0 { bq8 = (bq8 * max_lw) / rw }
+                    ui_draw_active_line(ui, 58, ly, bq8, i, edge_q8)
+                } else {
+                    u64 ba_q8 = 61 // 0.24 * 256
+                    if dist_fp >= 0 {
+                        u64 dec = (ui_abs(dist_fp) * 33) >> 16
+                        if dec < 143 { ba_q8 = 143 - dec } else { ba_q8 = 41 }
+                        if ba_q8 < 41 { ba_q8 = 41 }
+                    }
+                    u64 sq8 = 230
+                    u64 rw = kr_fb_measure_text(font32, line, sq8)
+                    if rw > max_lw && rw > 0 { sq8 = (sq8 * max_lw) / rw }
+                    u64 alpha = (ba_q8 * edge_q8) >> 8
+                    if alpha > 255 { alpha = 255 }
+                    ui_text(ui, font32, 58, ly, (sq8 << 32) | (alpha << 24) | 0xFFFFFF, line)
+                }
+            }
+            i = i + 1
+        }
+    }
+
+    // 4. Top-right retractable Queue pill
+    u64 show_q = load64(ui + 0x98)
+    ui_rect_a(ui, main_w - 112, 14, 96, 30, (165 << 24) | 0x141024)
+    u64 pill_lbl = "<< QUEUE"
+    if show_q != 0 { pill_lbl = "HIDE >>" }
+    ui_text(ui, font16, main_w - 100, 34, (256 << 32) | (225 << 24) | 0xECE8FF, pill_lbl)
+
+    // 5. Bottom frosted control bar
+    ui_rect_a(ui, 0, bar_y, main_w, 92, (188 << 24) | 0x0C0A16)
+    ui_rect_a(ui, 0, bar_y, main_w, 1,  (32  << 24) | 0xFFFFFF)
+    i64 pb_w = main_w - 80
+    if pb_w > 0 {
+        ui_rect_a(ui, 40, bar_y + 16, pb_w, 5, (46 << 24) | 0xFFFFFF)
+        u64 pos_ms = load64(ui + 0x48)
+        u64 dur_ms = load64(ui + 0x50)
+        u64 fill_w = 0
+        if dur_ms > 0 {
+            fill_w = (pos_ms * pb_w) / dur_ms
+            if fill_w > pb_w { fill_w = pb_w }
+        }
+        ui_rect_a(ui, 40, bar_y + 16, fill_w, 5, (242 << 24) | 0xD8B8FF)
+    }
+
+    ui_set_clip(ui, main_w, wh)
+    if kr_queue_count(st) > 0 {
+        u64 tid = kr_queue_slot_track(st, kr_queue_cur_slot(st))
+        ui_text(ui, font24, 40, bar_y + 62, (256 << 32) | (242 << 24) | 0xFFFFFF, kr_queue_title(st, tid))
+    }
+
+    // Time & volume readout ("M:SS / M:SS   VOL XX%")
+    u64 tp = ui_put_time(sbuf, 0, load64(ui + 0x48))
+    tp = ui_put_str(sbuf, tp, " / ", 8)
+    tp = ui_put_time(sbuf, tp, load64(ui + 0x50))
+    tp = ui_put_str(sbuf, tp, "   VOL ", 12)
+    tp = ui_put_u64(sbuf, tp, load64(ui + 0x60))
+    ui_put_str(sbuf, tp, "%", 4)
+    ui_text(ui, font16, 40, bar_y + 82, (256 << 32) | (185 << 24) | 0xD2CCE8, sbuf)
+
+    // Transport buttons
+    i64 cx = main_w / 2
+    ui_text(ui, font24, cx - 88, bar_y + 64, (256 << 32) | (218 << 24) | 0xE6E6FF, "<<")
+    u64 play_lbl = ">"
+    if load64(ui + 0x58) != 0 { play_lbl = "||" }
+    ui_text(ui, font24, cx - 18, bar_y + 64, (256 << 32) | (255 << 24) | 0xFFFFFF, play_lbl)
+    ui_text(ui, font24, cx + 56, bar_y + 64, (256 << 32) | (218 << 24) | 0xE6E6FF, ">>")
+
+    // Shuffle & Queue indicators
+    u64 shuf = kr_queue_is_shuffle(st)
+    if shuf != 0 {
+        ui_text(ui, font16, main_w - 185, bar_y + 62, (256 << 32) | (255 << 24) | 0xC884FF, "SHUF ON")
+    } else {
+        ui_text(ui, font16, main_w - 185, bar_y + 62, (256 << 32) | (145 << 24) | 0xC0C0D2, "SHUF")
+    }
+    u64 q_lbl = "QUEUE"
+    if show_q != 0 { q_lbl = "QUEUE*" }
+    ui_text(ui, font16, main_w - 95, bar_y + 62, (256 << 32) | (220 << 24) | 0xE8E8FF, q_lbl)
+
+    // 6. Retractable Queue Drawer
+    if qa_fp > 655 {
+        ui_set_clip(ui, ww, wh)
+        ui_rect_a(ui, main_w, 0, 310, wh, (215 << 24) | 0x0A0812)
+        ui_rect_a(ui, main_w, 0, 1,   wh, (32  << 24) | 0xFFFFFF)
+        ui_text(ui, font24, main_w + 18, 40, (256 << 32) | (242 << 24) | 0xFFFFFF, "QUEUE (LOOP ALL)")
+        ui_text(ui, font16, main_w + 18, 62, (256 << 32) | (165 << 24) | 0xC0B8E0, "Click to play | ^ v reorder")
+
+        u64 cs = kr_queue_cur_slot(st)
+        u64 qc = kr_queue_count(st)
+        u64 s = 0
+        while s < qc {
+            i64 iy = 78 + s * 44
+            if iy + 40 > wh - 10 { break }
+            if s == cs {
+                ui_rect_a(ui, main_w + 10, iy, 290, 38, (72 << 24) | 0xA662F2)
+            } else {
+                ui_rect_a(ui, main_w + 10, iy, 290, 38, (12 << 24) | 0xFFFFFF)
+            }
+            u64 tid = kr_queue_slot_track(st, s)
+            u64 rp = ui_put_u64(sbuf, 0, s + 1)
+            rp = ui_put_str(sbuf, rp, ". ", 4)
+            ui_put_str(sbuf, rp, kr_queue_title(st, tid), 20)
+            u64 row_a = 185
+            if s == cs { row_a = 255 }
+            ui_text(ui, font16, main_w + 20,  iy + 25, (256 << 32) | (row_a << 24) | 0xFFFFFF, sbuf)
+            ui_text(ui, font16, main_w + 246, iy + 25, (256 << 32) | (165 << 24) | 0xCCD0F2, "^")
+            ui_text(ui, font16, main_w + 274, iy + 25, (256 << 32) | (165 << 24) | 0xCCD0F2, "v")
+            s = s + 1
+        }
+    }
+}

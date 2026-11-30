@@ -1,0 +1,554 @@
+// src/main_android.kr -- 100% Pure KernRift ARM64 Android Bare-Framebuffer SpicyRift
+// Zero C, zero libc, zero Android NDK, zero X11:
+//   - Direct /dev/graphics/fb0 mmap + stride blit + FBIOPAN_DISPLAY (720x1280)
+//   - Direct /dev/input/event0 (ft5x06_ts touchscreen) + event7/8 (Power/Vol keys)
+//   - Real-time pure-KernRift MP3 decoding (mp3_decoder.kr) + RMS energy reactivity
+//   - Reuses player_core.kr, mp3_decoder.kr, fb_renderer.kr, app_ui.kr UNMODIFIED!
+// Compile directly ON the Lenovo K5:
+//   /data/local/tmp/kr/krc --arch=arm64 --target=linux --emit=elfexe src/main_android.kr -o spicy_arm64
+
+import "player_core.kr"
+import "mp3_decoder.kr"
+import "fb_renderer.kr"
+import "app_ui.kr"
+
+static u64 cli_argc = 0
+static u64 cli_argv = 0
+static u64 cli_envp = 0
+
+// Linux ARM64 generic syscall numbers (asm-generic/unistd.h):
+//   ioctl=29, faccessat=48, openat=56, close=57, getdents64=61,
+//   read=63, write=64, fstat=80, fstatat=79, exit_group=94,
+//   nanosleep=101, clock_gettime=113, munmap=215, mmap=222
+// AT_FDCWD = -100
+
+fn a_mmap(u64 sz) -> u64 {
+    i64 p = syscall_raw(222, 0, sz, 3, 0x22, 0 - 1, 0)
+    if p < 0 { return 0 }
+    return p
+}
+
+fn a_munmap(u64 ptr, u64 sz) {
+    if ptr != 0 && sz > 0 { syscall_raw(215, ptr, sz, 0, 0, 0, 0) }
+}
+
+fn a_open(u64 path, u64 flags) -> i64 {
+    return syscall_raw(56, 0 - 100, path, flags, 0, 0, 0) // openat(AT_FDCWD, ...)
+}
+
+fn a_close(i64 fd) {
+    if fd >= 0 { syscall_raw(57, fd, 0, 0, 0, 0, 0) }
+}
+
+fn a_now_ms(u64 ts) -> u64 {
+    syscall_raw(113, 1, ts, 0, 0, 0, 0) // CLOCK_MONOTONIC
+    return load64(ts + 0) * 1000 + load64(ts + 8) / 1000000
+}
+
+fn a_sleep_ms(u64 ts, u64 ms) {
+    store64(ts + 0, ms / 1000)
+    store64(ts + 8, (ms % 1000) * 1000000)
+    syscall_raw(101, ts, 0, 0, 0, 0, 0)
+}
+
+fn a_strlen(u64 s) -> u64 {
+    if s == 0 { return 0 }
+    u64 n = 0
+    while n < 4096 {
+        if load8(s + n) == 0 { break }
+        n = n + 1
+    }
+    return n
+}
+
+fn a_tolower(u64 c) -> u64 {
+    if c >= 65 && c <= 90 { return c + 32 }
+    return c
+}
+
+fn a_str_gt(u64 a, u64 b) -> u64 {
+    u64 i = 0
+    while i < 512 {
+        u64 ca = a_tolower(load8(a + i))
+        u64 cb = a_tolower(load8(b + i))
+        if ca > cb { return 1 }
+        if ca < cb { return 0 }
+        if ca == 0 { return 0 }
+        i = i + 1
+    }
+    return 0
+}
+
+fn a_has_ext_mp3(u64 s) -> u64 {
+    u64 n = a_strlen(s)
+    if n < 4 { return 0 }
+    if load8(s + n - 4) != 46 { return 0 }
+    if a_tolower(load8(s + n - 3)) != 109 { return 0 }
+    if a_tolower(load8(s + n - 2)) != 112 { return 0 }
+    if load8(s + n - 1) != 51 { return 0 }
+    return 1
+}
+
+fn a_strcpy(u64 dst, u64 src, u64 cap) -> u64 {
+    if cap == 0 { return 0 }
+    u64 i = 0
+    while i + 1 < cap {
+        u64 c = load8(src + i)
+        store8(dst + i, c)
+        if c == 0 { return i }
+        i = i + 1
+    }
+    store8(dst + cap - 1, 0)
+    return cap - 1
+}
+
+fn a_strcat(u64 dst, u64 pos, u64 src, u64 cap) -> u64 {
+    u64 i = 0
+    while pos + 1 < cap {
+        u64 c = load8(src + i)
+        if c == 0 { break }
+        store8(dst + pos, c)
+        pos = pos + 1
+        i = i + 1
+    }
+    store8(dst + pos, 0)
+    return pos
+}
+
+fn a_read_all(i64 fd, u64 buf, u64 len) -> u64 {
+    u64 done = 0
+    while done < len {
+        i64 r = syscall_raw(63, fd, buf + done, len - done, 0, 0, 0)
+        if r <= 0 { break }
+        done = done + r
+    }
+    return done
+}
+
+fn a_isqrt(u64 n) -> u64 {
+    if n == 0 { return 0 }
+    u64 x = n
+    u64 y = (x + 1) >> 1
+    while y < x { x = y; y = (x + n / x) >> 1 }
+    return x
+}
+
+// ---------------------------------------------------------------------------
+// Touchscreen & Hardware Button Input Adapter (satisfies app_ui.kr kr_x11_poll_event)
+// xw layout for Android evdev:
+//   0x00: ts_fd (i64, /dev/input/event0)
+//   0x08: pwr_fd (i64, /dev/input/event7)
+//   0x10: vol_fd (i64, /dev/input/event8)
+//   0x18: cur_x (u64)
+//   0x20: cur_y (u64)
+//   0x28: touch_down_pending (u64)
+//   0x30: ev_buf (24 bytes)
+// ---------------------------------------------------------------------------
+fn kr_x11_poll_event(u64 xw, u64 out_ev) -> u64 {
+    store64(out_ev + 0, 0)
+    u64 eb = xw + 0x30
+
+    // Check power button -> quit
+    i64 pfd = load64(xw + 0x08)
+    if pfd >= 0 {
+        while syscall_raw(63, pfd, eb, 24, 0, 0, 0) == 24 {
+            u64 et = load16(eb + 16)
+            u64 ec = load16(eb + 18)
+            u64 ev = load32(eb + 20)
+            if et == 1 && ec == 116 && ev == 1 {
+                store64(out_ev + 0, 4) // QUIT
+                return 4
+            }
+        }
+    }
+
+    // Check volume keys -> next/prev track
+    i64 vfd = load64(xw + 0x10)
+    if vfd >= 0 {
+        while syscall_raw(63, vfd, eb, 24, 0, 0, 0) == 24 {
+            u64 et = load16(eb + 16)
+            u64 ec = load16(eb + 18)
+            u64 ev = load32(eb + 20)
+            if et == 1 && ev == 1 {
+                if ec == 115 { store64(out_ev + 0, 1); store64(out_ev + 8, 110); return 1 } // VolUp -> 'n'
+                if ec == 114 { store64(out_ev + 0, 1); store64(out_ev + 8, 112); return 1 } // VolDown -> 'p'
+            }
+        }
+    }
+
+    // Check touchscreen (ft5x06_ts: EV_ABS=3, ABS_MT_POSITION_X=0x35, Y=0x36, TRACKING_ID=0x39)
+    i64 tfd = load64(xw + 0x00)
+    if tfd >= 0 {
+        while syscall_raw(63, tfd, eb, 24, 0, 0, 0) == 24 {
+            u64 et = load16(eb + 16)
+            u64 ec = load16(eb + 18)
+            u64 ev = load32(eb + 20)
+            if et == 3 {
+                if ec == 0x35 { store64(xw + 0x18, ev) }
+                else if ec == 0x36 { store64(xw + 0x20, ev) }
+                else if ec == 0x39 && ev != 0xFFFFFFFF { store64(xw + 0x28, 1) }
+            } else if et == 0 && ec == 0 && load64(xw + 0x28) != 0 {
+                store64(xw + 0x28, 0)
+                store64(out_ev + 0, 2) // ButtonPress
+                store64(out_ev + 8, 1)
+                store64(out_ev + 16, load64(xw + 0x18))
+                store64(out_ev + 24, load64(xw + 0x20))
+                return 2
+            }
+        }
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// MP3 Indexer & Track Loader
+// ---------------------------------------------------------------------------
+fn a_mp3_br(u64 idx) -> u64 {
+    if idx == 1  { return 32 }  if idx == 2  { return 40 }  if idx == 3  { return 48 }
+    if idx == 4  { return 56 }  if idx == 5  { return 64 }  if idx == 6  { return 80 }
+    if idx == 7  { return 96 }  if idx == 8  { return 112 } if idx == 9  { return 128 }
+    if idx == 10 { return 160 } if idx == 11 { return 192 } if idx == 12 { return 224 }
+    if idx == 13 { return 256 } if idx == 14 { return 320 }
+    return 0
+}
+
+fn a_mp3_sr(u64 idx) -> u64 {
+    if idx == 0 { return 44100 }
+    if idx == 1 { return 48000 }
+    if idx == 2 { return 32000 }
+    return 0
+}
+
+fn a_add_mp3(u64 rt, u64 path) {
+    u64 st = load64(rt + 0x00)
+    u64 title = rt + 0x200
+    u64 lrc   = rt + 0x300
+    u64 stem  = rt + 0x400
+
+    u64 plen = a_strlen(path)
+    u64 base = 0
+    u64 i = 0
+    while i < plen { if load8(path + i) == 47 { base = i + 1 }; i = i + 1 }
+    u64 tlen = a_strcpy(title, path + base, 248)
+    u64 d = tlen
+    while d > 0 { d = d - 1; if load8(title + d) == 46 { store8(title + d, 0); break } }
+    i = 0
+    while i < 248 {
+        u64 ch = load8(title + i)
+        if ch == 0 { break }
+        if ch == 95 { store8(title + i, 32) }
+        i = i + 1
+    }
+
+    u64 slen = a_strcpy(stem, path, 240)
+    d = slen
+    while d > 0 { d = d - 1; if load8(stem + d) == 46 { store8(stem + d, 0); slen = d; break } }
+    a_strcpy(lrc, stem, 248)
+    a_strcat(lrc, slen, ".lrc", 254)
+    if syscall_raw(48, 0 - 100, lrc, 4, 0, 0, 0) != 0 {
+        a_strcpy(lrc, stem, 248)
+        a_strcat(lrc, slen, ".txt", 254)
+        if syscall_raw(48, 0 - 100, lrc, 4, 0, 0, 0) != 0 { store8(lrc, 0) }
+    }
+    kr_queue_add(st, title, path, lrc, 0)
+}
+
+fn a_scan_dir(u64 rt, u64 dir) {
+    i64 dfd = a_open(dir, 0x10000) // O_RDONLY | O_DIRECTORY
+    if dfd < 0 { return }
+    u64 dent = a_mmap(8192)
+    u64 pool = a_mmap(128 * 512)
+    u64 ptrs = a_mmap(1024)
+    u64 count = 0
+    while count < 128 {
+        i64 nr = syscall_raw(61, dfd, dent, 8192, 0, 0, 0) // getdents64
+        if nr <= 0 { break }
+        u64 bpos = 0
+        while bpos < nr && count < 128 {
+            u64 reclen = load16(dent + bpos + 16)
+            if reclen == 0 { break }
+            u64 dname = dent + bpos + 19
+            if a_has_ext_mp3(dname) != 0 {
+                u64 dst = pool + count * 512
+                u64 p = a_strcpy(dst, dir, 500)
+                p = a_strcat(dst, p, "/", 505)
+                a_strcat(dst, p, dname, 510)
+                store64(ptrs + count * 8, dst)
+                count = count + 1
+            }
+            bpos = bpos + reclen
+        }
+    }
+    a_close(dfd)
+
+    u64 i = 0
+    while i < count {
+        u64 j = 0
+        while j + 1 < count - i {
+            u64 pa = load64(ptrs + j * 8)
+            u64 pb = load64(ptrs + (j + 1) * 8)
+            if a_str_gt(pa, pb) != 0 {
+                store64(ptrs + j * 8, pb)
+                store64(ptrs + (j + 1) * 8, pa)
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < count { a_add_mp3(rt, load64(ptrs + i * 8)); i = i + 1 }
+    a_munmap(dent, 8192); a_munmap(pool, 128 * 512); a_munmap(ptrs, 1024)
+}
+
+fn a_load_track(u64 rt) {
+    u64 st = load64(rt + 0x00)
+    if kr_queue_count(st) == 0 { return }
+    u64 tid = kr_queue_slot_track(st, kr_queue_cur_slot(st))
+    u64 mp3 = kr_queue_path(st, tid)
+    u64 lrc = kr_queue_lrc_path(st, tid)
+
+    i64 fd = a_open(mp3, 0)
+    if fd < 0 { return }
+    u64 sbuf = rt + 0x500
+    if syscall_raw(80, fd, sbuf, 0, 0, 0, 0) < 0 { a_close(fd); return }
+    u64 sz = load64(sbuf + 48)
+    if sz <= 16 || sz > 64 * 1024 * 1024 { a_close(fd); return }
+    u64 buf = a_mmap(sz)
+    if buf == 0 { a_close(fd); return }
+    a_read_all(fd, buf, sz)
+    a_close(fd)
+
+    u64 offs = load64(rt + 0x48)
+    u64 off = 0
+    if sz >= 10 && load8(buf) == 73 && load8(buf + 1) == 68 && load8(buf + 2) == 51 {
+        off = 10 + ((load8(buf + 6) & 0x7F) << 21) + ((load8(buf + 7) & 0x7F) << 14) +
+              ((load8(buf + 8) & 0x7F) << 7) + (load8(buf + 9) & 0x7F)
+    }
+    u64 n = 0
+    u64 rate = 44100
+    while off + 4 <= sz && n < 65536 {
+        if load8(buf + off) == 0xFF && (load8(buf + off + 1) & 0xE0) == 0xE0 {
+            u64 b1 = load8(buf + off + 1)
+            u64 b2 = load8(buf + off + 2)
+            u64 br = a_mp3_br((b2 >> 4) & 15)
+            u64 sr = a_mp3_sr((b2 >> 2) & 3)
+            u64 pad = (b2 >> 1) & 1
+            if ((b1 >> 3) & 3) == 3 && ((b1 >> 1) & 3) == 1 && br > 0 && sr > 0 {
+                u64 fbytes = (144000 * br) / sr + pad
+                if off + fbytes <= sz {
+                    if n == 0 { rate = sr }
+                    store32(offs + n * 4, off)
+                    n = n + 1
+                    off = off + fbytes
+                    continue
+                }
+            }
+        }
+        off = off + 1
+    }
+    if n == 0 { a_munmap(buf, sz); return }
+    u64 dur_ms = (n * 1152 * 1000) / rate
+    kr_queue_set_dur(st, tid, dur_ms)
+
+    // Load lyrics
+    kr_lyrics_clear(st)
+    if lrc != 0 && load8(lrc) != 0 {
+        i64 lfd = a_open(lrc, 0)
+        if lfd >= 0 {
+            if syscall_raw(80, lfd, sbuf, 0, 0, 0, 0) == 0 {
+                u64 lsz = load64(sbuf + 48)
+                if lsz > 0 && lsz < 512 * 1024 {
+                    u64 lbuf = a_mmap(lsz + 16)
+                    if lbuf != 0 {
+                        a_read_all(lfd, lbuf, lsz)
+                        store8(lbuf + lsz, 0)
+                        kr_lyrics_parse(st, lbuf, lsz, dur_ms)
+                        a_munmap(lbuf, lsz + 16)
+                    }
+                }
+            }
+            a_close(lfd)
+        }
+    }
+
+    u64 old_raw = load64(rt + 0x38)
+    u64 old_len = load64(rt + 0x40)
+    if old_raw != 0 { a_munmap(old_raw, old_len) }
+    store64(rt + 0x38, buf)
+    store64(rt + 0x40, sz)
+    store64(rt + 0x50, n)
+    store64(rt + 0x58, 0) // cur_fr
+    store64(rt + 0x60, rate)
+    store64(rt + 0x68, dur_ms)
+    store64(rt + 0x70, 1) // playing
+    kr_mp3_init(load64(rt + 0x08))
+}
+
+fn main() {
+    u64 rt     = a_mmap(4096)
+    u64 st     = a_mmap(512 * 1024)
+    u64 mp3dec = a_mmap(65536)
+    u64 rscr   = a_mmap(65536)
+    u64 ui     = a_mmap(4096)
+    u64 xw     = a_mmap(4096)
+    u64 offs   = a_mmap(256 * 1024)
+    u64 pcm    = a_mmap(8192)
+    store64(rt + 0x00, st)
+    store64(rt + 0x08, mp3dec)
+    store64(rt + 0x48, offs)
+
+    // Open /dev/graphics/fb0
+    i64 fbfd = a_open("/dev/graphics/fb0", 2) // O_RDWR
+    if fbfd < 0 { syscall_raw(94, 2, 0, 0, 0, 0, 0) }
+    u64 vinfo = rt + 0x600 // 160 B fb_var_screeninfo
+    u64 finfo = rt + 0x700 // 68 B fb_fix_screeninfo
+    syscall_raw(29, fbfd, 0x4600, vinfo, 0, 0, 0) // FBIOGET_VSCREENINFO
+    syscall_raw(29, fbfd, 0x4602, finfo, 0, 0, 0) // FBIOGET_FSCREENINFO
+    u64 w      = load32(vinfo + 0)
+    u64 h      = load32(vinfo + 4)
+    u64 stride = load32(finfo + 48) // smem_len at +24(u32), line_length at +48(u32) on 64-bit
+    u64 red_off = load32(vinfo + 56) // 0 = ABGR (RGBA), 16 = ARGB (BGRA)
+    if w == 0 || w > 1920 { w = 720 }
+    if h == 0 || h > 2560 { h = 1280 }
+    if stride < w * 4 { stride = 2944 }
+
+    u64 fb_map_sz = stride * h * 2
+    i64 hw_fb = syscall_raw(222, 0, fb_map_sz, 3, 1, fbfd, 0) // MAP_SHARED = 1
+    if hw_fb < 0 { syscall_raw(94, 3, 0, 0, 0, 0, 0) }
+    u64 sw_fb = a_mmap(w * h * 4)
+
+    // Open evdev inputs non-blocking (O_RDONLY | O_NONBLOCK = 0x800)
+    store64(xw + 0x00, a_open("/dev/input/event0", 0x800))
+    store64(xw + 0x08, a_open("/dev/input/event7", 0x800))
+    store64(xw + 0x10, a_open("/dev/input/event8", 0x800))
+
+    // Load tracks
+    kr_queue_clear(st)
+    u64 tracks_dir = "./tracks"
+    if cli_argc > 1 { tracks_dir = load64(cli_argv + 8) }
+    a_scan_dir(rt, tracks_dir)
+    if kr_queue_count(st) > 0 { a_load_track(rt) }
+
+    store64(ui + 0x00, st)
+    store64(ui + 0x08, rscr)
+    store64(ui + 0x10, xw)
+    store64(ui + 0x18, sw_fb)
+    store64(ui + 0x20, w)
+    store64(ui + 0x28, h)
+    store64(ui + 0x30, kr_font_blob(16))
+    store64(ui + 0x38, kr_font_blob(24))
+    store64(ui + 0x40, kr_font_blob(32))
+
+    u64 ts = rt + 0x100
+    u64 start_t = a_now_ms(ts)
+    u64 last_t  = start_t
+    u64 pos_ms  = 0
+    u64 rms_q8  = 0
+    u64 quit    = 0
+
+    while quit == 0 {
+        u64 t_now = a_now_ms(ts)
+        u64 dt = t_now - last_t
+        last_t = t_now
+
+        u64 playing = load64(rt + 0x70)
+        u64 dur_ms  = load64(rt + 0x68)
+        u64 ended   = 0
+        if playing != 0 && dur_ms > 0 {
+            pos_ms = pos_ms + dt
+            if pos_ms >= dur_ms { pos_ms = 0; ended = 1 }
+
+            // Real-time pure-KernRift MP3 frame decode to match pos_ms & drive live RMS!
+            u64 rate = load64(rt + 0x60)
+            u64 nfr  = load64(rt + 0x50)
+            u64 tgt_fr = ((pos_ms * rate) / 1000) / 1152
+            if tgt_fr > nfr { tgt_fr = nfr }
+            u64 cur_fr = load64(rt + 0x58)
+            u64 raw = load64(rt + 0x38)
+            u64 rlen = load64(rt + 0x40)
+            u64 steps = 0
+            while cur_fr < tgt_fr && steps < 4 {
+                u64 off = load32(offs + cur_fr * 4)
+                store64(pcm + 4608, 0)
+                u64 got = kr_mp3_decode_frame(mp3dec, raw + off, rlen - off, pcm, pcm + 4608)
+                cur_fr = cur_fr + 1
+                steps = steps + 1
+                if got > 0 {
+                    u64 sum_sq = 0
+                    u64 k = 0
+                    u64 ns = got * 2
+                    while k < ns {
+                        u64 raw16 = load16(pcm + k * 2)
+                        i64 s = raw16
+                        if (raw16 & 0x8000) != 0 { s = raw16 | 0xFFFFFFFFFFFF0000 }
+                        if s < 0 { s = 0 - s }
+                        u64 sc = s >> 7
+                        sum_sq = sum_sq + sc * sc
+                        k = k + 1
+                    }
+                    u64 r = a_isqrt(sum_sq / ns)
+                    if r > 255 { r = 255 }
+                    rms_q8 = (rms_q8 * 166 + r * 90) >> 8
+                }
+            }
+            store64(rt + 0x58, cur_fr)
+        } else {
+            rms_q8 = (rms_q8 * 210) >> 8
+        }
+
+        store64(ui + 0x48, pos_ms)
+        store64(ui + 0x50, dur_ms)
+        store64(ui + 0x58, playing)
+        store64(ui + 0x60, 85)
+        store64(ui + 0x68, rms_q8)
+        store64(ui + 0x70, t_now - start_t)
+        store64(ui + 0x78, dt)
+        store64(ui + 0x80, t_now)
+        store64(ui + 0x88, 0)
+        store64(ui + 0x90, ended)
+
+        kr_app_step(ui)
+        u64 flags = load64(ui + 0xC0)
+        if (flags & 1) != 0 { quit = 1; break }
+        if (flags & 4) != 0 { store64(rt + 0x70, 1 - load64(rt + 0x70)) }
+        if (flags & 16) != 0 { a_load_track(rt); pos_ms = 0 }
+        if (flags & 32) != 0 {
+            pos_ms = load64(ui + 0xE0)
+            u64 rate = load64(rt + 0x60)
+            store64(rt + 0x58, ((pos_ms * rate) / 1000) / 1152)
+            kr_mp3_init(mp3dec)
+        }
+
+        kr_app_render(ui)
+
+        // Blit sw_fb -> /dev/graphics/fb0 with hardware stride & RGB/BGR channel order
+        u64 y = 0
+        while y < h {
+            u64 srow = sw_fb + y * w * 4
+            u64 drow = hw_fb + y * stride
+            u64 x = 0
+            if red_off == 0 {
+                // Hardware expects RGBA (R in byte 0, B in byte 2): swap R & B
+                while x < w {
+                    u64 px = load32(srow + x * 4)
+                    u64 rb = ((px & 0xFF) << 16) | ((px >> 16) & 0xFF) | (px & 0xFF00FF00)
+                    store32(drow + x * 4, rb)
+                    x = x + 1
+                }
+            } else {
+                while x < w {
+                    store64(drow + x * 4, load64(srow + x * 4))
+                    x = x + 2
+                }
+            }
+            y = y + 1
+        }
+        // Trigger Qualcomm MDSS panel refresh via FBIOPAN_DISPLAY (0x4606)
+        store32(vinfo + 24, 0) // yoffset = 0
+        syscall_raw(29, fbfd, 0x4606, vinfo, 0, 0, 0)
+        a_sleep_ms(ts, 16)
+    }
+
+    a_close(fbfd)
+    syscall_raw(94, 0, 0, 0, 0, 0, 0)
+}

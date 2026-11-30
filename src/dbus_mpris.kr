@@ -1,0 +1,545 @@
+// src/dbus_mpris.kr -- Pure KernRift Raw D-Bus Binary Wire Protocol MPRIS2 Server
+// Zero libdbus-1, zero libc: raw Linux AF_UNIX syscalls + EXTERNAL SASL auth +
+// little-endian D-Bus v1 marshaling for Wayland/GNOME & mini-keyboard media keys.
+// Strict W^X: all buffers live in caller-provided 16 KiB workspace `db`.
+//
+// Workspace Layout (`db`: 16384 bytes):
+//   0x0000: fd (i64)
+//   0x0008: serial (u64)
+//   0x0010: pollfd (16 B)
+//   0x0080: sockaddr_un (112 B)
+//   0x0100: tx_buf (4096 B)
+//   0x1100: rx_buf (4096 B)
+//   0x2100: sender_str (128 B)
+//   0x2180: member_str (128 B)
+//   0x2200: iface_str  (128 B)
+//   0x2280: arg1_str   (128 B)
+//   0x2300: arg2_str   (128 B)
+//   0x2400: body_buf   (4096 B)
+
+fn db_write_exact(i64 fd, u64 buf, u64 n) -> i64 {
+    u64 done = 0
+    while done < n {
+        i64 w = syscall_raw(1, fd, buf + done, n - done, 0, 0, 0)
+        if w <= 0 { return 0 - 1 }
+        done = done + w
+    }
+    return done
+}
+
+fn db_read_exact(i64 fd, u64 buf, u64 n) -> i64 {
+    u64 done = 0
+    while done < n {
+        i64 r = syscall_raw(0, fd, buf + done, n - done, 0, 0, 0)
+        if r <= 0 { return 0 - 1 }
+        done = done + r
+    }
+    return done
+}
+
+fn db_strlen(u64 s) -> u64 {
+    if s == 0 { return 0 }
+    u64 n = 0
+    while n < 4096 {
+        if load8(s + n) == 0 { break }
+        n = n + 1
+    }
+    return n
+}
+
+fn db_streq(u64 a, u64 b) -> u64 {
+    u64 i = 0
+    while i < 256 {
+        u64 ca = load8(a + i)
+        u64 cb = load8(b + i)
+        if ca != cb { return 0 }
+        if ca == 0 { return 1 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn db_align(u64 pos, u64 a) -> u64 {
+    return (pos + a - 1) & (0 - a)
+}
+
+fn db_pad_zero(u64 buf, u64 pos, u64 a) -> u64 {
+    u64 nxt = db_align(pos, a)
+    while pos < nxt {
+        store8(buf + pos, 0)
+        pos = pos + 1
+    }
+    return pos
+}
+
+fn db_put_str(u64 buf, u64 pos, u64 s) -> u64 {
+    pos = db_pad_zero(buf, pos, 4)
+    u64 len = db_strlen(s)
+    store32(buf + pos, len)
+    pos = pos + 4
+    u64 i = 0
+    while i < len {
+        store8(buf + pos + i, load8(s + i))
+        i = i + 1
+    }
+    store8(buf + pos + len, 0)
+    return pos + len + 1
+}
+
+fn db_put_sig(u64 buf, u64 pos, u64 s) -> u64 {
+    u64 len = db_strlen(s)
+    store8(buf + pos, len)
+    pos = pos + 1
+    u64 i = 0
+    while i < len {
+        store8(buf + pos + i, load8(s + i))
+        i = i + 1
+    }
+    store8(buf + pos + len, 0)
+    return pos + len + 1
+}
+
+// Append header field (yv) with string/object-path value (code=1,2,3,4,6,7)
+fn db_hdr_str(u64 buf, u64 pos, u64 code, u64 sig_ch, u64 s) -> u64 {
+    pos = db_pad_zero(buf, pos, 8)
+    store8(buf + pos + 0, code)
+    store8(buf + pos + 1, 1)
+    store8(buf + pos + 2, sig_ch)
+    store8(buf + pos + 3, 0)
+    pos = pos + 4
+    return db_put_str(buf, pos, s)
+}
+
+// Append header field (yv) with u32 value (code=5 REPLY_SERIAL)
+fn db_hdr_u32(u64 buf, u64 pos, u64 code, u64 val) -> u64 {
+    pos = db_pad_zero(buf, pos, 8)
+    store8(buf + pos + 0, code)
+    store8(buf + pos + 1, 1)
+    store8(buf + pos + 2, 117) // 'u'
+    store8(buf + pos + 3, 0)
+    store32(buf + pos + 4, val)
+    return pos + 8
+}
+
+// Append header field (yv) with signature value (code=8 SIGNATURE)
+fn db_hdr_sig(u64 buf, u64 pos, u64 sig) -> u64 {
+    pos = db_pad_zero(buf, pos, 8)
+    store8(buf + pos + 0, 8)
+    store8(buf + pos + 1, 1)
+    store8(buf + pos + 2, 103) // 'g'
+    store8(buf + pos + 3, 0)
+    return db_put_sig(buf, pos + 4, sig)
+}
+
+// Append dict entry {sv} with string value into body_buf
+fn db_dict_str(u64 buf, u64 pos, u64 key, u64 val) -> u64 {
+    pos = db_pad_zero(buf, pos, 8)
+    pos = db_put_str(buf, pos, key)
+    store8(buf + pos + 0, 1)
+    store8(buf + pos + 1, 115) // 's'
+    store8(buf + pos + 2, 0)
+    pos = pos + 3
+    return db_put_str(buf, pos, val)
+}
+
+// Append dict entry {sv} with bool value into body_buf
+fn db_dict_bool(u64 buf, u64 pos, u64 key, u64 val) -> u64 {
+    pos = db_pad_zero(buf, pos, 8)
+    pos = db_put_str(buf, pos, key)
+    store8(buf + pos + 0, 1)
+    store8(buf + pos + 1, 98) // 'b'
+    store8(buf + pos + 2, 0)
+    pos = db_pad_zero(buf, pos + 3, 4)
+    store32(buf + pos, val)
+    return pos + 4
+}
+
+fn db_next_serial(u64 db) -> u64 {
+    u64 s = load64(db + 0x08) + 1
+    store64(db + 0x08, s)
+    return s
+}
+
+// Finalize header (fill serial, body_len, fields_len, pad to 8) and send header + body
+fn db_send_msg(u64 db, u64 msg_type, u64 hdr_end, u64 body_ptr, u64 body_len) -> i64 {
+    i64 fd = load64(db + 0x00)
+    u64 tx = db + 0x0100
+    u64 ser = db_next_serial(db)
+    store8(tx + 0, 0x6C) // 'l' little-endian
+    store8(tx + 1, msg_type)
+    store8(tx + 2, 0)
+    store8(tx + 3, 1)    // protocol v1
+    store32(tx + 4, body_len)
+    store32(tx + 8, ser)
+    store32(tx + 12, hdr_end - 16)
+    u64 total_hdr = db_pad_zero(tx, hdr_end, 8)
+    if db_write_exact(fd, tx, total_hdr) < 0 { return 0 - 1 }
+    if body_len > 0 {
+        if db_write_exact(fd, body_ptr, body_len) < 0 { return 0 - 1 }
+    }
+    return 0
+}
+
+fn db_emit_properties_changed(u64 db, u64 playing) {
+    u64 tx   = db + 0x0100
+    u64 body = db + 0x2400
+
+    // Body: s "org.mpris.MediaPlayer2.Player", a{sv} {"PlaybackStatus": <"Playing"|"Paused">}, as []
+    u64 bp = db_put_str(body, 0, "org.mpris.MediaPlayer2.Player")
+    bp = db_pad_zero(body, bp, 4)
+    u64 arr_len_pos = bp
+    bp = bp + 4
+    bp = db_pad_zero(body, bp, 8)
+    u64 arr_start = bp
+    u64 st_str = "Paused"
+    if playing != 0 { st_str = "Playing" }
+    bp = db_dict_str(body, bp, "PlaybackStatus", st_str)
+    store32(body + arr_len_pos, bp - arr_start)
+    bp = db_pad_zero(body, bp, 4)
+    store32(body + bp, 0) // empty invalidated_properties array
+    bp = bp + 4
+
+    u64 hp = 16
+    hp = db_hdr_str(tx, hp, 1, 111, "/org/mpris/MediaPlayer2")
+    hp = db_hdr_str(tx, hp, 2, 115, "org.freedesktop.DBus.Properties")
+    hp = db_hdr_str(tx, hp, 3, 115, "PropertiesChanged")
+    hp = db_hdr_sig(tx, hp, "sa{sv}as")
+    db_send_msg(db, 4, hp, body, bp)
+}
+
+fn db_send_reply_empty(u64 db, u64 dest, u64 reply_ser) {
+    u64 tx = db + 0x0100
+    u64 hp = 16
+    hp = db_hdr_u32(tx, hp, 5, reply_ser)
+    hp = db_hdr_str(tx, hp, 6, 115, dest)
+    db_send_msg(db, 2, hp, 0, 0)
+}
+
+fn db_send_reply_str(u64 db, u64 dest, u64 reply_ser, u64 s) {
+    u64 tx   = db + 0x0100
+    u64 body = db + 0x2400
+    u64 bp   = db_put_str(body, 0, s)
+    u64 hp   = 16
+    hp = db_hdr_u32(tx, hp, 5, reply_ser)
+    hp = db_hdr_str(tx, hp, 6, 115, dest)
+    hp = db_hdr_sig(tx, hp, "s")
+    db_send_msg(db, 2, hp, body, bp)
+}
+
+fn db_send_reply_var_str(u64 db, u64 dest, u64 reply_ser, u64 s) {
+    u64 tx   = db + 0x0100
+    u64 body = db + 0x2400
+    store8(body + 0, 1); store8(body + 1, 115); store8(body + 2, 0)
+    u64 bp = db_put_str(body, 3, s)
+    u64 hp = 16
+    hp = db_hdr_u32(tx, hp, 5, reply_ser)
+    hp = db_hdr_str(tx, hp, 6, 115, dest)
+    hp = db_hdr_sig(tx, hp, "v")
+    db_send_msg(db, 2, hp, body, bp)
+}
+
+fn db_send_reply_var_bool(u64 db, u64 dest, u64 reply_ser, u64 val) {
+    u64 tx   = db + 0x0100
+    u64 body = db + 0x2400
+    store8(body + 0, 1); store8(body + 1, 98); store8(body + 2, 0); store8(body + 3, 0)
+    store32(body + 4, val)
+    u64 hp = 16
+    hp = db_hdr_u32(tx, hp, 5, reply_ser)
+    hp = db_hdr_str(tx, hp, 6, 115, dest)
+    hp = db_hdr_sig(tx, hp, "v")
+    db_send_msg(db, 2, hp, body, 8)
+}
+
+fn db_send_reply_error(u64 db, u64 dest, u64 reply_ser) {
+    u64 tx   = db + 0x0100
+    u64 body = db + 0x2400
+    u64 bp   = db_put_str(body, 0, "Unknown method")
+    u64 hp   = 16
+    hp = db_hdr_str(tx, hp, 4, 115, "org.freedesktop.DBus.Error.UnknownMethod")
+    hp = db_hdr_u32(tx, hp, 5, reply_ser)
+    hp = db_hdr_str(tx, hp, 6, 115, dest)
+    hp = db_hdr_sig(tx, hp, "s")
+    db_send_msg(db, 3, hp, body, bp)
+}
+
+fn db_copy_str(u64 dst, u64 src, u64 len) {
+    u64 n = len
+    if n > 127 { n = 127 }
+    u64 i = 0
+    while i < n {
+        store8(dst + i, load8(src + i))
+        i = i + 1
+    }
+    store8(dst + n, 0)
+}
+
+// Read one D-Bus message and handle it if it's a METHOD_CALL
+fn db_read_and_handle(u64 rt, u64 db) -> i64 {
+    i64 fd = load64(db + 0x00)
+    u64 rx = db + 0x1100
+    if db_read_exact(fd, rx, 16) < 0 { return 0 - 1 }
+
+    u64 mtype    = load8(rx + 1)
+    u64 body_len = load32(rx + 4)
+    u64 serial   = load32(rx + 8)
+    u64 flen     = load32(rx + 12)
+    u64 hdr_pad  = db_align(16 + flen, 8) - 16
+    u64 rem      = hdr_pad + body_len
+
+    // If oversized (> 3800 B), drain and ignore
+    if rem > 3800 {
+        u64 left = rem
+        while left > 0 {
+            u64 c = left; if c > 2048 { c = 2048 }
+            if db_read_exact(fd, rx + 16, c) < 0 { return 0 - 1 }
+            left = left - c
+        }
+        return 0
+    }
+    if rem > 0 {
+        if db_read_exact(fd, rx + 16, rem) < 0 { return 0 - 1 }
+    }
+    if mtype != 1 { return 0 } // only handle METHOD_CALL
+
+    u64 sender = db + 0x2100
+    u64 member = db + 0x2180
+    u64 iface  = db + 0x2200
+    store8(sender, 0); store8(member, 0); store8(iface, 0)
+
+    // Parse header fields a(yv) at rx + 16 .. rx + 16 + flen
+    u64 p = 16
+    u64 fend = 16 + flen
+    while p < fend {
+        p = db_align(p, 8)
+        if p + 4 > fend { break }
+        u64 fcode = load8(rx + p)
+        u64 slen  = load8(rx + p + 1)
+        u64 sch   = load8(rx + p + 2)
+        p = p + 2 + slen + 1
+        if sch == 115 || sch == 111 {
+            // 's' or 'o'
+            p = db_align(p, 4)
+            u64 vlen = load32(rx + p); p = p + 4
+            if fcode == 2 { db_copy_str(iface,  rx + p, vlen) }
+            else if fcode == 3 { db_copy_str(member, rx + p, vlen) }
+            else if fcode == 7 { db_copy_str(sender, rx + p, vlen) }
+            p = p + vlen + 1
+        } else if sch == 117 {
+            // 'u'
+            p = db_align(p, 4) + 4
+        } else if sch == 103 {
+            // 'g'
+            u64 glen = load8(rx + p)
+            p = p + 1 + glen + 1
+        } else {
+            break
+        }
+    }
+
+    u64 bstart = rx + 16 + hdr_pad
+    u64 playing = load64(rt + 0x08)
+
+    // Dispatch MPRIS2 & D-Bus Introspectable / Properties methods
+    if db_streq(member, "Introspect") != 0 {
+        u64 xml = "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\"><node><interface name=\"org.freedesktop.DBus.Introspectable\"><method name=\"Introspect\"><arg name=\"data\" direction=\"out\" type=\"s\"/></method></interface><interface name=\"org.freedesktop.DBus.Properties\"><method name=\"Get\"><arg direction=\"in\" type=\"s\"/><arg direction=\"in\" type=\"s\"/><arg direction=\"out\" type=\"v\"/></method><method name=\"GetAll\"><arg direction=\"in\" type=\"s\"/><arg direction=\"out\" type=\"a{sv}\"/></method><signal name=\"PropertiesChanged\"><arg type=\"s\"/><arg type=\"a{sv}\"/><arg type=\"as\"/></signal></interface><interface name=\"org.mpris.MediaPlayer2\"><property name=\"CanQuit\" type=\"b\" access=\"read\"/><property name=\"CanRaise\" type=\"b\" access=\"read\"/><property name=\"Identity\" type=\"s\" access=\"read\"/></interface><interface name=\"org.mpris.MediaPlayer2.Player\"><method name=\"Next\"/><method name=\"Previous\"/><method name=\"Pause\"/><method name=\"PlayPause\"/><method name=\"Stop\"/><method name=\"Play\"/><property name=\"PlaybackStatus\" type=\"s\" access=\"read\"/><property name=\"CanGoNext\" type=\"b\" access=\"read\"/><property name=\"CanGoPrevious\" type=\"b\" access=\"read\"/><property name=\"CanPlay\" type=\"b\" access=\"read\"/><property name=\"CanPause\" type=\"b\" access=\"read\"/><property name=\"CanControl\" type=\"b\" access=\"read\"/></interface></node>"
+        db_send_reply_str(db, sender, serial, xml)
+    } else if db_streq(member, "PlayPause") != 0 {
+        store64(rt + 0x10, 1); db_send_reply_empty(db, sender, serial)
+    } else if db_streq(member, "Play") != 0 {
+        store64(rt + 0x10, 2); db_send_reply_empty(db, sender, serial)
+    } else if db_streq(member, "Pause") != 0 {
+        store64(rt + 0x10, 3); db_send_reply_empty(db, sender, serial)
+    } else if db_streq(member, "Stop") != 0 {
+        store64(rt + 0x10, 4); db_send_reply_empty(db, sender, serial)
+    } else if db_streq(member, "Next") != 0 {
+        store64(rt + 0x10, 5); db_send_reply_empty(db, sender, serial)
+    } else if db_streq(member, "Previous") != 0 {
+        store64(rt + 0x10, 6); db_send_reply_empty(db, sender, serial)
+    } else if db_streq(member, "PlaybackStatus") != 0 {
+        u64 st_s = "Paused"
+        if playing != 0 { st_s = "Playing" }
+        db_send_reply_str(db, sender, serial, st_s)
+    } else if db_streq(member, "Get") != 0 && body_len >= 8 {
+        // Parse 2 strings: iface, prop
+        u64 l1 = load32(bstart)
+        u64 p2 = db_align(4 + l1 + 1, 4)
+        if p2 + 4 <= body_len {
+            u64 l2 = load32(bstart + p2)
+            u64 arg2 = db + 0x2300
+            db_copy_str(arg2, bstart + p2 + 4, l2)
+            if db_streq(arg2, "PlaybackStatus") != 0 {
+                u64 st_s = "Paused"
+                if playing != 0 { st_s = "Playing" }
+                db_send_reply_var_str(db, sender, serial, st_s)
+            } else if db_streq(arg2, "Identity") != 0 {
+                db_send_reply_var_str(db, sender, serial, "SpicyRift")
+            } else {
+                db_send_reply_var_bool(db, sender, serial, 1)
+            }
+        } else {
+            db_send_reply_error(db, sender, serial)
+        }
+    } else if db_streq(member, "GetAll") != 0 && body_len >= 4 {
+        u64 l1 = load32(bstart)
+        u64 arg1 = db + 0x2280
+        db_copy_str(arg1, bstart + 4, l1)
+        u64 tx   = db + 0x0100
+        u64 body = db + 0x2400
+        u64 bp   = 4
+        bp = db_pad_zero(body, bp, 8)
+        u64 arr_start = bp
+        if db_streq(arg1, "org.mpris.MediaPlayer2.Player") != 0 {
+            u64 st_s = "Paused"
+            if playing != 0 { st_s = "Playing" }
+            bp = db_dict_str(body, bp, "PlaybackStatus", st_s)
+            bp = db_dict_bool(body, bp, "CanControl", 1)
+            bp = db_dict_bool(body, bp, "CanPlay", 1)
+            bp = db_dict_bool(body, bp, "CanPause", 1)
+            bp = db_dict_bool(body, bp, "CanGoNext", 1)
+            bp = db_dict_bool(body, bp, "CanGoPrevious", 1)
+        } else {
+            bp = db_dict_str(body, bp, "Identity", "SpicyRift")
+            bp = db_dict_bool(body, bp, "CanQuit", 1)
+            bp = db_dict_bool(body, bp, "CanRaise", 0)
+        }
+        store32(body + 0, bp - arr_start)
+        u64 hp = 16
+        hp = db_hdr_u32(tx, hp, 5, serial)
+        hp = db_hdr_str(tx, hp, 6, 115, sender)
+        hp = db_hdr_sig(tx, hp, "a{sv}")
+        db_send_msg(db, 2, hp, body, bp)
+    } else {
+        db_send_reply_error(db, sender, serial)
+    }
+    return 0
+}
+
+// Entry point for cloned MPRIS2 thread
+fn kr_mpris_thread(u64 rt) {
+    u64 sock_path = load64(rt + 0x18)
+    u64 db        = load64(rt + 0x20)
+    if sock_path == 0 || db == 0 { return }
+
+    // socket(AF_UNIX=1, SOCK_STREAM=1, 0)
+    i64 fd = syscall_raw(41, 1, 1, 0, 0, 0, 0)
+    if fd < 0 { return }
+    store64(db + 0x00, fd)
+    store64(db + 0x08, 0)
+
+    // sockaddr_un at db + 0x80
+    u64 sa = db + 0x80
+    u64 z = 0
+    while z < 112 { store8(sa + z, 0); z = z + 1 }
+    store16(sa, 1) // AF_UNIX
+    u64 plen = db_strlen(sock_path)
+    if plen > 106 { plen = 106 }
+    u64 i = 0
+    while i < plen { store8(sa + 2 + i, load8(sock_path + i)); i = i + 1 }
+
+    if syscall_raw(42, fd, sa, 2 + plen + 1, 0, 0, 0) < 0 {
+        syscall_raw(3, fd, 0, 0, 0, 0, 0)
+        return
+    }
+
+    // D-Bus SASL EXTERNAL auth: "\0AUTH EXTERNAL <hex(decimal(uid))>\r\n"
+    u64 uid = syscall_raw(102, 0, 0, 0, 0, 0, 0) // SYS_getuid
+    u64 tx  = db + 0x0100
+    u64 rx  = db + 0x1100
+    store8(tx + 0, 0) // NUL byte required by D-Bus Unix transport
+    u64 hdr_s = "AUTH EXTERNAL "
+    u64 k = 0
+    while k < 14 { store8(tx + 1 + k, load8(hdr_s + k)); k = k + 1 }
+    u64 pos = 15
+
+    // Format uid to decimal digits in rx+0..15, then hex-encode each ASCII byte
+    u64 dn = 0
+    if uid == 0 {
+        store8(rx + 0, 48); dn = 1
+    } else {
+        u64 v = uid
+        while v > 0 && dn < 16 {
+            store8(rx + dn, 48 + (v % 10))
+            v = v / 10
+            dn = dn + 1
+        }
+    }
+    u64 hex = "0123456789abcdef"
+    while dn > 0 {
+        dn = dn - 1
+        u64 ch = load8(rx + dn)
+        store8(tx + pos + 0, load8(hex + ((ch >> 4) & 15)))
+        store8(tx + pos + 1, load8(hex + (ch & 15)))
+        pos = pos + 2
+    }
+    store8(tx + pos + 0, 13) // '\r'
+    store8(tx + pos + 1, 10) // '\n'
+    pos = pos + 2
+    if db_write_exact(fd, tx, pos) < 0 {
+        syscall_raw(3, fd, 0, 0, 0, 0, 0)
+        return
+    }
+
+    // Read "OK <guid>\r\n"
+    u64 rlen = 0
+    while rlen < 256 {
+        if db_read_exact(fd, rx + rlen, 1) < 0 {
+            syscall_raw(3, fd, 0, 0, 0, 0, 0)
+            return
+        }
+        if load8(rx + rlen) == 10 { break }
+        rlen = rlen + 1
+    }
+    if load8(rx + 0) != 79 || load8(rx + 1) != 75 {
+        syscall_raw(3, fd, 0, 0, 0, 0, 0)
+        return
+    }
+
+    // Send "BEGIN\r\n"
+    if db_write_exact(fd, "BEGIN\r\n", 7) < 0 {
+        syscall_raw(3, fd, 0, 0, 0, 0, 0)
+        return
+    }
+
+    // 1. org.freedesktop.DBus.Hello()
+    u64 hp = 16
+    hp = db_hdr_str(tx, hp, 1, 111, "/org/freedesktop/DBus")
+    hp = db_hdr_str(tx, hp, 2, 115, "org.freedesktop.DBus")
+    hp = db_hdr_str(tx, hp, 3, 115, "Hello")
+    hp = db_hdr_str(tx, hp, 6, 115, "org.freedesktop.DBus")
+    if db_send_msg(db, 1, hp, 0, 0) < 0 { syscall_raw(3, fd, 0, 0, 0, 0, 0); return }
+
+    // 2. org.freedesktop.DBus.RequestName("org.mpris.MediaPlayer2.spicyrift", 0)
+    u64 body = db + 0x2400
+    u64 bp = db_put_str(body, 0, "org.mpris.MediaPlayer2.spicyrift")
+    bp = db_pad_zero(body, bp, 4)
+    store32(body + bp, 0)
+    bp = bp + 4
+    hp = 16
+    hp = db_hdr_str(tx, hp, 1, 111, "/org/freedesktop/DBus")
+    hp = db_hdr_str(tx, hp, 2, 115, "org.freedesktop.DBus")
+    hp = db_hdr_str(tx, hp, 3, 115, "RequestName")
+    hp = db_hdr_str(tx, hp, 6, 115, "org.freedesktop.DBus")
+    hp = db_hdr_sig(tx, hp, "su")
+    if db_send_msg(db, 1, hp, body, bp) < 0 { syscall_raw(3, fd, 0, 0, 0, 0, 0); return }
+
+    // Emit initial status & serve requests until quit
+    u64 last_p = load64(rt + 0x08)
+    db_emit_properties_changed(db, last_p)
+
+    u64 pfd = db + 0x10
+    while load64(rt + 0x00) == 0 {
+        u64 cur_p = load64(rt + 0x08)
+        if cur_p != last_p {
+            last_p = cur_p
+            db_emit_properties_changed(db, last_p)
+        }
+        store32(pfd + 0, fd)
+        store16(pfd + 4, 1) // POLLIN
+        store16(pfd + 6, 0)
+        i64 pr = syscall_raw(7, pfd, 1, 50, 0, 0, 0)
+        if pr > 0 {
+            if db_read_and_handle(rt, db) < 0 { break }
+        }
+    }
+    syscall_raw(3, fd, 0, 0, 0, 0, 0)
+}

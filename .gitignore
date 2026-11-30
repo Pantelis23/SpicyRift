@@ -1,0 +1,22 @@
+# Compiled binaries
+spicy_player
+spicy_player.exe
+spicy_player.krbo
+build/
+*.o
+*.obj
+
+# Large local assets (downloaded/generated locally)
+models/
+tracks/*.mp3
+tracks/*.lrc
+tracks/*.txt
+
+# Backup build artifacts
+backup_option1/build/
+backup_option1/spicy_player
+
+# Misc
+__pycache__/
+*.pyc
+.DS_Store

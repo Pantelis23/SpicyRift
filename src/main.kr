@@ -1,0 +1,969 @@
+// src/main.kr -- 100% Pure KernRift Zero-C, Zero-libc, Zero-ASM-File Application
+// Built directly with: krc --arch=x86_64 --target=linux --emit=elfexe src/main.kr -o spicy_player
+
+import "player_core.kr"
+import "icon_data.kr"
+import "mp3_decoder.kr"
+import "audio_pulse.kr"
+import "fb_renderer.kr"
+import "x11_wire.kr"
+import "app_ui.kr"
+import "dbus_mpris.kr"
+import "whisper_sync.kr"
+
+fn kr_x11_poll_event(u64 xw, u64 ev) -> u64 { return x11_poll_event(xw, ev) }
+
+static u64 cli_argc = 0
+static u64 cli_argv = 0
+static u64 cli_envp = 0
+
+// Pure-KernRift hardware atomic spinlock + SYS_clone thread spawner
+fn kr_lock(u64 ptr) {
+    while atomic_cas(ptr, 0, 1) == 0 {
+        asm("0xF3 0x90") // pause
+    }
+}
+
+fn kr_unlock(u64 ptr) {
+    atomic_store(ptr, 0)
+}
+
+fn kr_spawn_thread(u64 fn_ptr, u64 arg, u64 stack_top) -> i64 {
+    u64 sp = (stack_top & (0 - 16)) - 16
+    store64(sp + 0, fn_ptr)
+    store64(sp + 8, arg)
+    u64 flags = 0x10F00 // CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD
+    i64 tid = 0
+    asm {
+        "0x31 0xD2";                  // xor edx, edx
+        "0x45 0x31 0xD2";             // xor r10d, r10d
+        "0x45 0x31 0xC0";             // xor r8d, r8d
+        "0xB8 0x38 0x00 0x00 0x00";   // mov eax, 56 (SYS_clone)
+        "0x0F 0x05";                  // syscall
+        "0x48 0x85 0xC0";             // test rax, rax
+        "0x75 0x0D";                  // jnz +13
+        "pop rbx";                    // 1B: fn_ptr
+        "pop rdi";                    // 1B: arg
+        "call rbx";                   // 2B: invoke thread entry
+        "0x31 0xFF";                  // 2B: xor edi, edi
+        "0xB8 0x3C 0x00 0x00 0x00";   // 5B: mov eax, 60 (SYS_exit)
+        "0x0F 0x05"                   // 2B: syscall
+    } in(flags -> rdi, sp -> rsi) out(rax -> tid) clobbers(rcx, r11, rdx, r8, r10)
+    return tid
+}
+
+// ---------------------------------------------------------------------------
+// Low-level Linux Syscall & String Helpers
+// ---------------------------------------------------------------------------
+fn rt_mmap(u64 sz) -> u64 {
+    i64 p = syscall_raw(9, 0, sz, 3, 0x22, 0 - 1, 0)
+    if p < 0 { return 0 }
+    return p
+}
+
+fn rt_munmap(u64 ptr, u64 sz) {
+    if ptr != 0 && sz > 0 {
+        syscall_raw(11, ptr, sz, 0, 0, 0, 0)
+    }
+}
+
+fn rt_now_ms(u64 ts) -> u64 {
+    syscall_raw(228, 1, ts, 0, 0, 0, 0) // SYS_clock_gettime(CLOCK_MONOTONIC)
+    return load64(ts + 0) * 1000 + load64(ts + 8) / 1000000
+}
+
+fn rt_sleep_ms(u64 ts, u64 ms) {
+    store64(ts + 0, ms / 1000)
+    store64(ts + 8, (ms % 1000) * 1000000)
+    syscall_raw(35, ts, 0, 0, 0, 0, 0) // SYS_nanosleep
+}
+
+fn rt_strlen(u64 s) -> u64 {
+    if s == 0 { return 0 }
+    u64 n = 0
+    while n < 4096 {
+        if load8(s + n) == 0 { break }
+        n = n + 1
+    }
+    return n
+}
+
+fn rt_tolower(u64 c) -> u64 {
+    if c >= 65 && c <= 90 { return c + 32 }
+    return c
+}
+
+fn rt_str_gt(u64 a, u64 b) -> u64 {
+    u64 i = 0
+    while i < 512 {
+        u64 ca = rt_tolower(load8(a + i))
+        u64 cb = rt_tolower(load8(b + i))
+        if ca > cb { return 1 }
+        if ca < cb { return 0 }
+        if ca == 0 { return 0 }
+        i = i + 1
+    }
+    return 0
+}
+
+fn rt_has_ext_mp3(u64 s) -> u64 {
+    u64 n = rt_strlen(s)
+    if n < 4 { return 0 }
+    if load8(s + n - 4) != 46 { return 0 } // '.'
+    if rt_tolower(load8(s + n - 3)) != 109 { return 0 } // 'm'
+    if rt_tolower(load8(s + n - 2)) != 112 { return 0 } // 'p'
+    if load8(s + n - 1) != 51 { return 0 } // '3'
+    return 1
+}
+
+fn rt_strcpy(u64 dst, u64 src, u64 cap) -> u64 {
+    if cap == 0 { return 0 }
+    u64 i = 0
+    while i + 1 < cap {
+        u64 c = load8(src + i)
+        store8(dst + i, c)
+        if c == 0 { return i }
+        i = i + 1
+    }
+    store8(dst + cap - 1, 0)
+    return cap - 1
+}
+
+fn rt_strcat(u64 dst, u64 pos, u64 src, u64 cap) -> u64 {
+    u64 i = 0
+    while pos + 1 < cap {
+        u64 c = load8(src + i)
+        if c == 0 { break }
+        store8(dst + pos, c)
+        pos = pos + 1
+        i = i + 1
+    }
+    store8(dst + pos, 0)
+    return pos
+}
+
+fn rt_getenv(u64 envp, u64 key) -> u64 {
+    u64 klen = rt_strlen(key)
+    u64 idx = 0
+    while idx < 512 {
+        u64 entry = load64(envp + idx * 8)
+        if entry == 0 { break }
+        u64 ok = 1
+        u64 i = 0
+        while i < klen {
+            if load8(entry + i) != load8(key + i) { ok = 0; break }
+            i = i + 1
+        }
+        if ok != 0 && load8(entry + klen) == 61 { // '='
+            return entry + klen + 1
+        }
+        idx = idx + 1
+    }
+    return 0
+}
+
+fn rt_isqrt(u64 n) -> u64 {
+    if n == 0 { return 0 }
+    u64 x = n
+    u64 y = (x + 1) >> 1
+    while y < x {
+        x = y
+        y = (x + n / x) >> 1
+    }
+    return x
+}
+
+fn rt_read_file_all(i64 fd, u64 buf, u64 len) -> u64 {
+    u64 done = 0
+    while done < len {
+        i64 r = syscall_raw(0, fd, buf + done, len - done, 0, 0, 0)
+        if r <= 0 { break }
+        done = done + r
+    }
+    return done
+}
+
+fn rt_write_all(i64 fd, u64 buf, u64 len) {
+    u64 done = 0
+    while done < len {
+        i64 w = syscall_raw(1, fd, buf + done, len - done, 0, 0, 0)
+        if w <= 0 { break }
+        done = done + w
+    }
+}
+
+fn rt_read_whole_file(u64 path, u64 out_sz) -> u64 {
+    store64(out_sz, 0)
+    i64 fd = syscall_raw(2, path, 0, 0, 0, 0, 0)
+    if fd < 0 { return 0 }
+    u64 sbuf = rt_mmap(256)
+    if sbuf == 0 || syscall_raw(5, fd, sbuf, 0, 0, 0, 0) < 0 {
+        syscall_raw(3, fd, 0, 0, 0, 0, 0)
+        if sbuf != 0 { rt_munmap(sbuf, 256) }
+        return 0
+    }
+    u64 sz = load64(sbuf + 48)
+    rt_munmap(sbuf, 256)
+    u64 buf = rt_mmap(sz + 16)
+    if buf == 0 { syscall_raw(3, fd, 0, 0, 0, 0, 0); return 0 }
+    rt_read_file_all(fd, buf, sz)
+    syscall_raw(3, fd, 0, 0, 0, 0, 0)
+    store64(out_sz, sz)
+    return buf
+}
+
+fn rt_map_readonly_file(u64 path, u64 out_sz) -> u64 {
+    store64(out_sz, 0)
+    i64 fd = syscall_raw(2, path, 0, 0, 0, 0, 0)
+    if fd < 0 { return 0 }
+    u64 sbuf = rt_mmap(256)
+    if sbuf == 0 || syscall_raw(5, fd, sbuf, 0, 0, 0, 0) < 0 {
+        syscall_raw(3, fd, 0, 0, 0, 0, 0)
+        if sbuf != 0 { rt_munmap(sbuf, 256) }
+        return 0
+    }
+    u64 sz = load64(sbuf + 48)
+    rt_munmap(sbuf, 256)
+    if sz == 0 { syscall_raw(3, fd, 0, 0, 0, 0, 0); return 0 }
+    i64 base = syscall_raw(9, 0, sz, 1, 2, fd, 0)
+    syscall_raw(3, fd, 0, 0, 0, 0, 0)
+    if base < 0 { return 0 }
+    store64(out_sz, sz)
+    return base
+}
+
+fn rt_write_whole_file(u64 path, u64 buf, u64 len) -> i64 {
+    i64 fd = syscall_raw(2, path, 0x241, 420, 0, 0, 0)
+    if fd < 0 { return 0 - 1 }
+    rt_write_all(fd, buf, len)
+    syscall_raw(3, fd, 0, 0, 0, 0, 0)
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// MP3 Frame Scanner, Track Loader, Seek, & LRC Saver
+// ---------------------------------------------------------------------------
+fn rt_mp3_bitrate(u64 idx) -> u64 {
+    if idx == 1  { return 32 }
+    if idx == 2  { return 40 }
+    if idx == 3  { return 48 }
+    if idx == 4  { return 56 }
+    if idx == 5  { return 64 }
+    if idx == 6  { return 80 }
+    if idx == 7  { return 96 }
+    if idx == 8  { return 112 }
+    if idx == 9  { return 128 }
+    if idx == 10 { return 160 }
+    if idx == 11 { return 192 }
+    if idx == 12 { return 224 }
+    if idx == 13 { return 256 }
+    if idx == 14 { return 320 }
+    return 0
+}
+
+fn rt_mp3_srate(u64 idx) -> u64 {
+    if idx == 0 { return 44100 }
+    if idx == 1 { return 48000 }
+    if idx == 2 { return 32000 }
+    return 0
+}
+
+fn rt_load_current_track(u64 rt) {
+    u64 st = load64(rt + 0x30)
+    if kr_queue_count(st) == 0 { return }
+    u64 tid = kr_queue_slot_track(st, kr_queue_cur_slot(st))
+    u64 mp3_path = kr_queue_path(st, tid)
+    u64 lrc_path = kr_queue_lrc_path(st, tid)
+
+    // Open & read MP3 file
+    i64 fd = syscall_raw(2, mp3_path, 0, 0, 0, 0, 0)
+    if fd < 0 { return }
+    u64 sbuf = rt + 0x440
+    if syscall_raw(5, fd, sbuf, 0, 0, 0, 0) < 0 {
+        syscall_raw(3, fd, 0, 0, 0, 0, 0)
+        return
+    }
+    u64 sz = load64(sbuf + 48) // st_size on Linux x86_64
+    if sz <= 16 || sz > 64 * 1024 * 1024 {
+        syscall_raw(3, fd, 0, 0, 0, 0, 0)
+        return
+    }
+    u64 buf = rt_mmap(sz)
+    if buf == 0 {
+        syscall_raw(3, fd, 0, 0, 0, 0, 0)
+        return
+    }
+    u64 got = rt_read_file_all(fd, buf, sz)
+    syscall_raw(3, fd, 0, 0, 0, 0, 0)
+    if got != sz { rt_munmap(buf, sz); return }
+
+    // Index MPEG-1 Layer III frames into 256 KiB u32 offset table
+    u64 offs = rt_mmap(256 * 1024)
+    if offs == 0 { rt_munmap(buf, sz); return }
+
+    u64 off = 0
+    if sz >= 10 && load8(buf) == 73 && load8(buf + 1) == 68 && load8(buf + 2) == 51 {
+        // Skip ID3v2 header
+        off = 10 + ((load8(buf + 6) & 0x7F) << 21) + ((load8(buf + 7) & 0x7F) << 14) +
+              ((load8(buf + 8) & 0x7F) << 7) + (load8(buf + 9) & 0x7F)
+    }
+
+    u64 n = 0
+    u64 rate = 44100
+    while off + 4 <= sz && n < 65536 {
+        if load8(buf + off) == 0xFF && (load8(buf + off + 1) & 0xE0) == 0xE0 {
+            u64 b1 = load8(buf + off + 1)
+            u64 b2 = load8(buf + off + 2)
+            u64 ver   = (b1 >> 3) & 3
+            u64 layer = (b1 >> 1) & 3
+            u64 br    = rt_mp3_bitrate((b2 >> 4) & 15)
+            u64 sr    = rt_mp3_srate((b2 >> 2) & 3)
+            u64 pad   = (b2 >> 1) & 1
+            if ver == 3 && layer == 1 && br > 0 && sr > 0 {
+                u64 fbytes = (144000 * br) / sr + pad
+                if off + fbytes <= sz {
+                    if n == 0 { rate = sr }
+                    store32(offs + n * 4, off)
+                    n = n + 1
+                    off = off + fbytes
+                    continue
+                }
+            }
+        }
+        off = off + 1
+    }
+
+    if n == 0 {
+        rt_munmap(buf, sz)
+        rt_munmap(offs, 256 * 1024)
+        return
+    }
+
+    u64 dur_ms = (n * 1152 * 1000) / rate
+    kr_queue_set_dur(st, tid, dur_ms)
+
+    // Load & parse .lrc / .txt lyrics
+    kr_lyrics_clear(st)
+    if lrc_path != 0 && load8(lrc_path) != 0 {
+        i64 lfd = syscall_raw(2, lrc_path, 0, 0, 0, 0, 0)
+        if lfd >= 0 {
+            if syscall_raw(5, lfd, sbuf, 0, 0, 0, 0) == 0 {
+                u64 lsz = load64(sbuf + 48)
+                if lsz > 0 && lsz < 512 * 1024 {
+                    u64 lbuf = rt_mmap(lsz + 16)
+                    if lbuf != 0 {
+                        if rt_read_file_all(lfd, lbuf, lsz) == lsz {
+                            store8(lbuf + lsz, 0)
+                            kr_lyrics_parse(st, lbuf, lsz, dur_ms)
+                        }
+                        rt_munmap(lbuf, lsz + 16)
+                    }
+                }
+            }
+            syscall_raw(3, lfd, 0, 0, 0, 0, 0)
+        }
+    }
+
+    // Swap active stream under audio spinlock
+    kr_lock(rt + 0x28)
+    u64 old_raw  = load64(rt + 0x68)
+    u64 old_len  = load64(rt + 0x70)
+    u64 old_offs = load64(rt + 0x78)
+    store64(rt + 0x68, buf)
+    store64(rt + 0x70, sz)
+    store64(rt + 0x78, offs)
+    store64(rt + 0x80, n)
+    store64(rt + 0x88, 0)
+    store64(rt + 0x90, rate)
+    store64(rt + 0x98, dur_ms)
+    store64(rt + 0xA0, 0)
+    store64(rt + 0xA8, 0)
+    store64(rt + 0x08, 1) // playing = 1
+    kr_mp3_init(load64(rt + 0x38))
+    kr_unlock(rt + 0x28)
+
+    if old_raw != 0  { rt_munmap(old_raw, old_len) }
+    if old_offs != 0 { rt_munmap(old_offs, 256 * 1024) }
+}
+
+fn rt_seek_to_ms(u64 rt, i64 target_ms) {
+    u64 discard = rt + 0x500 // 4608 B scratch? Better: use mmap or dedicated 8 KiB discard buffer!
+    // Use scratch at load64(rt + 0xD0) (8 KiB discard PCM buffer)
+    discard = load64(rt + 0xD0)
+    kr_lock(rt + 0x28)
+    u64 rate = load64(rt + 0x90)
+    u64 nfr  = load64(rt + 0x80)
+    if rate > 0 && nfr > 0 {
+        i64 t = target_ms
+        if t < 0 { t = 0 }
+        u64 fidx = ((t * rate) / 1000) / 1152
+        if fidx >= nfr { fidx = nfr - 1 }
+        u64 dec  = load64(rt + 0x38)
+        u64 raw  = load64(rt + 0x68)
+        u64 rlen = load64(rt + 0x70)
+        u64 offs = load64(rt + 0x78)
+        kr_mp3_init(dec)
+        u64 ps = 0
+        if fidx >= 3 { ps = fidx - 3 }
+        u64 k = ps
+        while k < fidx {
+            u64 off = load32(offs + k * 4)
+            store64(discard + 4608, 0)
+            kr_mp3_decode_frame(dec, raw + off, rlen - off, discard, discard + 4608)
+            k = k + 1
+        }
+        store64(rt + 0x88, fidx)
+        store64(rt + 0xA0, fidx * 1152)
+        store64(rt + 0xA8, 0)
+    }
+    kr_unlock(rt + 0x28)
+}
+
+fn rt_save_current_lrc(u64 rt) {
+    u64 st = load64(rt + 0x30)
+    u64 lc = kr_lyrics_count(st)
+    if kr_queue_count(st) == 0 || lc == 0 { return }
+    u64 tid = kr_queue_slot_track(st, kr_queue_cur_slot(st))
+    u64 mp3 = kr_queue_path(st, tid)
+    u64 outp = rt + 0x500
+    u64 plen = rt_strcpy(outp, mp3, 250)
+    // Replace extension with .lrc
+    u64 dot = plen
+    while dot > 0 {
+        dot = dot - 1
+        if load8(outp + dot) == 46 { break }
+    }
+    if load8(outp + dot) == 46 { plen = dot }
+    rt_strcat(outp, plen, ".lrc", 256)
+
+    // open(outp, O_WRONLY|O_CREAT|O_TRUNC = 0x241, 0644 = 420)
+    i64 fd = syscall_raw(2, outp, 0x241, 420, 0, 0, 0)
+    if fd < 0 { return }
+    u64 lbuf = rt + 0x600
+    u64 i = 0
+    while i < lc {
+        u64 ms = kr_lyrics_time_ms(st, i)
+        u64 m  = ms / 60000
+        u64 s  = (ms / 1000) % 60
+        u64 cs = (ms % 1000) / 10
+        store8(lbuf + 0, 91) // '['
+        store8(lbuf + 1, 48 + (m / 10))
+        store8(lbuf + 2, 48 + (m % 10))
+        store8(lbuf + 3, 58) // ':'
+        store8(lbuf + 4, 48 + (s / 10))
+        store8(lbuf + 5, 48 + (s % 10))
+        store8(lbuf + 6, 46) // '.'
+        store8(lbuf + 7, 48 + (cs / 10))
+        store8(lbuf + 8, 48 + (cs % 10))
+        store8(lbuf + 9, 93) // ']'
+        u64 p = rt_strcat(lbuf, 10, kr_lyrics_text(st, i), 240)
+        store8(lbuf + p, 10) // '\n'
+        rt_write_all(fd, lbuf, p + 1)
+        i = i + 1
+    }
+    syscall_raw(3, fd, 0, 0, 0, 0, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Directory & CLI Path Scanner (getdents64, zero libc)
+// ---------------------------------------------------------------------------
+fn rt_add_mp3_path(u64 rt, u64 path) {
+    u64 st = load64(rt + 0x30)
+    u64 title = rt + 0x600
+    u64 lrc   = rt + 0x700
+    u64 stem  = rt + 0x800
+
+    // Extract basename after last '/'
+    u64 plen = rt_strlen(path)
+    u64 base = 0
+    u64 i = 0
+    while i < plen {
+        if load8(path + i) == 47 { base = i + 1 }
+        i = i + 1
+    }
+    u64 tlen = rt_strcpy(title, path + base, 250)
+    // Strip extension and turn '_' into ' '
+    u64 d = tlen
+    while d > 0 {
+        d = d - 1
+        if load8(title + d) == 46 { store8(title + d, 0); break }
+    }
+    i = 0
+    while i < 250 {
+        u64 ch = load8(title + i)
+        if ch == 0 { break }
+        if ch == 95 { store8(title + i, 32) }
+        i = i + 1
+    }
+
+    // Check <stem>.lrc, then <stem>.txt via SYS_access (21, R_OK=4)
+    u64 slen = rt_strcpy(stem, path, 245)
+    d = slen
+    while d > 0 {
+        d = d - 1
+        if load8(stem + d) == 46 { store8(stem + d, 0); slen = d; break }
+    }
+    rt_strcpy(lrc, stem, 250)
+    rt_strcat(lrc, slen, ".lrc", 256)
+    if syscall_raw(21, lrc, 4, 0, 0, 0, 0) != 0 {
+        rt_strcpy(lrc, stem, 250)
+        rt_strcat(lrc, slen, ".txt", 256)
+        if syscall_raw(21, lrc, 4, 0, 0, 0, 0) != 0 {
+            store8(lrc, 0)
+        }
+    }
+    kr_queue_add(st, title, path, lrc, 0)
+}
+
+fn rt_scan_path(u64 rt, u64 arg) {
+    u64 sbuf = rt + 0x440
+    if syscall_raw(4, arg, sbuf, 0, 0, 0, 0) < 0 { return } // SYS_stat
+    u64 mode = load32(sbuf + 24) & 0xF000
+    if mode == 0x8000 {
+        // S_ISREG
+        if rt_has_ext_mp3(arg) != 0 { rt_add_mp3_path(rt, arg) }
+        return
+    }
+    if mode != 0x4000 { return } // S_ISDIR
+
+    // open(arg, O_RDONLY|O_DIRECTORY = 0x10000, 0)
+    i64 dfd = syscall_raw(2, arg, 0x10000, 0, 0, 0, 0)
+    if dfd < 0 { return }
+
+    // Scratch: 8 KiB getdents64 buffer + 64 KiB path list (128 * 512 B) + 1 KiB ptrs
+    u64 dent_buf = rt_mmap(8192)
+    u64 str_pool = rt_mmap(128 * 512)
+    u64 ptr_arr  = rt_mmap(1024)
+    if dent_buf == 0 || str_pool == 0 || ptr_arr == 0 {
+        syscall_raw(3, dfd, 0, 0, 0, 0, 0)
+        return
+    }
+
+    u64 count = 0
+    while count < 128 {
+        i64 nread = syscall_raw(217, dfd, dent_buf, 8192, 0, 0, 0) // SYS_getdents64
+        if nread <= 0 { break }
+        u64 bpos = 0
+        while bpos < nread && count < 128 {
+            u64 reclen = load16(dent_buf + bpos + 16)
+            if reclen == 0 { break }
+            u64 dname = dent_buf + bpos + 19
+            if rt_has_ext_mp3(dname) != 0 {
+                u64 dst = str_pool + count * 512
+                u64 p = rt_strcpy(dst, arg, 500)
+                p = rt_strcat(dst, p, "/", 505)
+                rt_strcat(dst, p, dname, 510)
+                store64(ptr_arr + count * 8, dst)
+                count = count + 1
+            }
+            bpos = bpos + reclen
+        }
+    }
+    syscall_raw(3, dfd, 0, 0, 0, 0, 0)
+
+    // Sort paths case-insensitively (pure u64 bubble sort, zero negative indices)
+    u64 i = 0
+    while i < count {
+        u64 j = 0
+        while j + 1 < count - i {
+            u64 pa = load64(ptr_arr + j * 8)
+            u64 pb = load64(ptr_arr + (j + 1) * 8)
+            if rt_str_gt(pa, pb) != 0 {
+                store64(ptr_arr + j * 8, pb)
+                store64(ptr_arr + (j + 1) * 8, pa)
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+
+    i = 0
+    while i < count {
+        rt_add_mp3_path(rt, load64(ptr_arr + i * 8))
+        i = i + 1
+    }
+
+    rt_munmap(dent_buf, 8192)
+    rt_munmap(str_pool, 128 * 512)
+    rt_munmap(ptr_arr, 1024)
+}
+
+// ---------------------------------------------------------------------------
+// Pure KernRift Audio Thread (clones via start.S, zero pthread/libm)
+// ---------------------------------------------------------------------------
+@export
+fn kr_audio_thread(u64 rt) {
+    u64 pcm = rt_mmap(8192) // 4608 B PCM + consumed u64 at +4608
+    if pcm == 0 { return }
+    u64 ts = rt + 0x420
+
+    while load64(rt + 0x00) == 0 {
+        kr_lock(rt + 0x28)
+        u64 playing = load64(rt + 0x08)
+        u64 raw     = load64(rt + 0x68)
+        u64 nfr     = load64(rt + 0x80)
+        if playing == 0 || raw == 0 || nfr == 0 {
+            store64(rt + 0xB8, (load64(rt + 0xB8) * 218) >> 8)
+            kr_unlock(rt + 0x28)
+            rt_sleep_ms(ts, 12)
+            continue
+        }
+        u64 cur_fr = load64(rt + 0x88)
+        if cur_fr >= nfr {
+            store64(rt + 0xA8, 1) // track_ended = 1
+            store64(rt + 0xB8, (load64(rt + 0xB8) * 205) >> 8)
+            kr_unlock(rt + 0x28)
+            rt_sleep_ms(ts, 12)
+            continue
+        }
+
+        u64 rate = load64(rt + 0x90)
+        u64 krau = load64(rt + 0x40)
+        if load64(rt + 0xC0) == 0 || load64(rt + 0xC8) != rate {
+            if load64(rt + 0xC0) != 0 {
+                kr_audio_close(krau)
+                store64(rt + 0xC0, 0)
+            }
+            if kr_audio_open(krau, load64(rt + 0x60), rate) == 0 {
+                store64(rt + 0xC0, 1)
+                store64(rt + 0xC8, rate)
+            }
+        }
+
+        u64 offs = load64(rt + 0x78)
+        u64 off  = load32(offs + cur_fr * 4)
+        u64 rlen = load64(rt + 0x70)
+        store64(pcm + 4608, 0)
+        u64 got = kr_mp3_decode_frame(load64(rt + 0x38), raw + off, rlen - off, pcm, pcm + 4608)
+        cur_fr = cur_fr + 1
+        store64(rt + 0x88, cur_fr)
+        store64(rt + 0xA0, cur_fr * 1152)
+
+        // Apply integer volume & compute RMS energy (0..255)
+        u64 vol = load64(rt + 0xB0)
+        u64 nsamp = got * 2
+        u64 sum_sq = 0
+        u64 i = 0
+        while i < nsamp {
+            u64 raw16 = load16(pcm + i * 2)
+            i64 s = raw16
+            if (raw16 & 0x8000) != 0 { s = raw16 | 0xFFFFFFFFFFFF0000 }
+            s = (s * vol) / 100
+            if s > 32767 { s = 32767 }
+            if s < 0 - 32768 { s = 0 - 32768 }
+            store16(pcm + i * 2, s & 0xFFFF)
+            i64 abs_s = s
+            if abs_s < 0 { abs_s = 0 - abs_s }
+            u64 scaled = abs_s >> 7 // 0..255
+            sum_sq = sum_sq + scaled * scaled
+            i = i + 1
+        }
+        if nsamp > 0 {
+            u64 rms = rt_isqrt(sum_sq / nsamp)
+            if rms > 255 { rms = 255 }
+            u64 prev = load64(rt + 0xB8)
+            store64(rt + 0xB8, (prev * 166 + rms * 90) >> 8)
+        }
+        u64 is_open = load64(rt + 0xC0)
+        kr_unlock(rt + 0x28)
+
+        if is_open != 0 && got > 0 {
+            if kr_audio_write(krau, pcm, got * 4) < 0 {
+                kr_lock(rt + 0x28)
+                kr_audio_close(krau)
+                store64(rt + 0xC0, 0)
+                kr_unlock(rt + 0x28)
+            }
+        } else {
+            rt_sleep_ms(ts, 12)
+        }
+    }
+
+    if load64(rt + 0xC0) != 0 {
+        kr_audio_close(load64(rt + 0x40))
+    }
+    rt_munmap(pcm, 8192)
+}
+
+// ---------------------------------------------------------------------------
+// Background Auto-Sync Thread (Pure KernRift Whisper tiny.en)
+// Automatically detects any .mp3 + .txt missing a .lrc, aligns word-by-word,
+// writes <stem>.lrc, and notifies main thread to hot-reload lyrics!
+// ---------------------------------------------------------------------------
+fn rt_reload_current_lyrics(u64 rt) {
+    u64 st = load64(rt + 0x30)
+    if kr_queue_count(st) == 0 { return }
+    u64 tid = kr_queue_slot_track(st, kr_queue_cur_slot(st))
+    u64 lrc_path = kr_queue_lrc_path(st, tid)
+    if lrc_path == 0 || load8(lrc_path) == 0 { return }
+    i64 lfd = syscall_raw(2, lrc_path, 0, 0, 0, 0, 0)
+    if lfd < 0 { return }
+    u64 sbuf = rt + 0x440
+    if syscall_raw(5, lfd, sbuf, 0, 0, 0, 0) == 0 {
+        u64 lsz = load64(sbuf + 48)
+        if lsz > 0 && lsz < 512 * 1024 {
+            u64 lbuf = rt_mmap(lsz + 16)
+            if lbuf != 0 {
+                if rt_read_file_all(lfd, lbuf, lsz) == lsz {
+                    store8(lbuf + lsz, 0)
+                    kr_lyrics_clear(st)
+                    kr_lyrics_parse(st, lbuf, lsz, load64(rt + 0x98))
+                }
+                rt_munmap(lbuf, lsz + 16)
+            }
+        }
+    }
+    syscall_raw(3, lfd, 0, 0, 0, 0, 0)
+}
+
+@export
+fn kr_sync_thread(u64 rt) {
+    u64 st = load64(rt + 0x30)
+    u64 qc = kr_queue_count(st)
+    u64 scratch = rt_mmap(4096)
+    if scratch == 0 { return }
+    u64 stem = scratch
+    u64 lrc  = scratch + 512
+    u64 txt  = scratch + 1024
+
+    u64 tid = 0
+    while tid < qc && load64(rt + 0x00) == 0 {
+        u64 mp3 = kr_queue_path(st, tid)
+        u64 slen = rt_strcpy(stem, mp3, 245)
+        u64 d = slen
+        while d > 0 {
+            d = d - 1
+            if load8(stem + d) == 46 { store8(stem + d, 0); slen = d; break }
+        }
+        rt_strcpy(lrc, stem, 250)
+        rt_strcat(lrc, slen, ".lrc", 255)
+        rt_strcpy(txt, stem, 250)
+        rt_strcat(txt, slen, ".txt", 255)
+
+        // If .lrc is missing AND .txt exists -> auto-sync via pure-KernRift Whisper tiny.en!
+        if syscall_raw(21, lrc, 4, 0, 0, 0, 0) != 0 && syscall_raw(21, txt, 4, 0, 0, 0, 0) == 0 {
+            if kr_whisper_sync_track(mp3, txt, lrc) == 0 {
+                // Update track's lrc_path in player_core state arena (offset 0x11A00 + tid * 256)
+                rt_strcpy(st + 0x11A00 + tid * 256, lrc, 256)
+                atomic_store(rt + 0xD8, tid + 1)
+            }
+        }
+        tid = tid + 1
+    }
+    rt_munmap(scratch, 4096)
+}
+
+// ---------------------------------------------------------------------------
+// Main Entrypoint (krc --emit=elfexe fills cli_argc, cli_argv, cli_envp)
+// ---------------------------------------------------------------------------
+fn main() {
+    u64 argc = cli_argc
+    u64 argv = cli_argv
+    u64 envp = cli_envp
+
+    // Allocate all W^X workspaces via anonymous mmap
+    u64 rt      = rt_mmap(4096)
+    u64 st      = rt_mmap(512 * 1024)
+    u64 mp3dec  = rt_mmap(65536)
+    u64 krau    = rt_mmap(8192)
+    u64 rscr    = rt_mmap(65536)
+    u64 xw      = rt_mmap(16384)
+    u64 ui      = rt_mmap(4096)
+    u64 dbus_ws = rt_mmap(16384)
+    u64 disc    = rt_mmap(8192)
+    if rt == 0 || st == 0 || xw == 0 || ui == 0 { syscall_raw(231, 1, 0, 0, 0, 0, 0) }
+
+    store64(rt + 0x30, st)
+    store64(rt + 0x38, mp3dec)
+    store64(rt + 0x40, krau)
+    store64(rt + 0x48, rscr)
+    store64(rt + 0x50, xw)
+    store64(rt + 0x58, ui)
+    store64(rt + 0x20, dbus_ws)
+    store64(rt + 0xD0, disc)
+    store64(rt + 0xB0, 85) // default volume 85%
+
+    // Resolve XDG_RUNTIME_DIR, PulseAudio socket, D-Bus socket, DISPLAY, XAUTHORITY
+    u64 xdg = rt_getenv(envp, "XDG_RUNTIME_DIR")
+    if xdg == 0 { xdg = "/run/user/1000" }
+
+    u64 psock = rt + 0x100
+    u64 pp = rt_strcpy(psock, xdg, 220)
+    rt_strcat(psock, pp, "/pulse/native", 250)
+    store64(rt + 0x60, psock)
+
+    u64 dsock = rt + 0x200
+    u64 dbus_env = rt_getenv(envp, "DBUS_SESSION_BUS_ADDRESS")
+    u64 parsed_dbus = 0
+    if dbus_env != 0 {
+        // Parse "unix:path=/path/to/bus" (stop at ',' or NUL)
+        u64 pfx = "unix:path="
+        u64 ok = 1
+        u64 k = 0
+        while k < 10 {
+            if load8(dbus_env + k) != load8(pfx + k) { ok = 0; break }
+            k = k + 1
+        }
+        if ok != 0 {
+            u64 j = 0
+            while j < 240 {
+                u64 ch = load8(dbus_env + 10 + j)
+                if ch == 0 || ch == 44 { break } // ',' or NUL
+                store8(dsock + j, ch)
+                j = j + 1
+            }
+            store8(dsock + j, 0)
+            parsed_dbus = 1
+        }
+    }
+    if parsed_dbus == 0 {
+        u64 dp = rt_strcpy(dsock, xdg, 220)
+        rt_strcat(dsock, dp, "/bus", 250)
+    }
+    store64(rt + 0x18, dsock)
+
+    u64 disp = rt_getenv(envp, "DISPLAY")
+    if disp == 0 { disp = ":0" }
+    u64 xauth = rt_getenv(envp, "XAUTHORITY")
+    if xauth == 0 || load8(xauth) == 0 {
+        u64 home = rt_getenv(envp, "HOME")
+        if home != 0 {
+            u64 xab = rt + 0x300
+            u64 xp = rt_strcpy(xab, home, 220)
+            rt_strcat(xab, xp, "/.Xauthority", 250)
+            xauth = xab
+        } else {
+            xauth = ""
+        }
+    }
+
+    // Populate queue from CLI args or ./tracks
+    kr_queue_clear(st)
+    if argc > 1 {
+        u64 ai = 1
+        while ai < argc {
+            rt_scan_path(rt, load64(argv + ai * 8))
+            ai = ai + 1
+        }
+    } else {
+        rt_scan_path(rt, "./tracks")
+    }
+
+    // Open pure-KernRift X11 window
+    u64 win_w = 1120
+    u64 win_h = 720
+    if kr_x11_open(xw, disp, xauth, win_w, win_h) != 0 { syscall_raw(231, 1, 0, 0, 0, 0, 0) }
+
+    // Allocate software ARGB framebuffer (16 MiB handles up to 4K without realloc)
+    u64 fb_bytes = 16 * 1024 * 1024
+    u64 fb = rt_mmap(fb_bytes)
+    if fb == 0 { kr_x11_close(xw); syscall_raw(231, 1, 0, 0, 0, 0, 0) }
+
+    store64(ui + 0x00, st)
+    store64(ui + 0x08, rscr)
+    store64(ui + 0x10, xw)
+    store64(ui + 0x18, fb)
+    store64(ui + 0x20, win_w)
+    store64(ui + 0x28, win_h)
+    store64(ui + 0x30, kr_font_blob(16))
+    store64(ui + 0x38, kr_font_blob(24))
+    store64(ui + 0x40, kr_font_blob(32))
+
+    // Load initial track & spawn audio + MPRIS2 + background Whisper auto-sync threads
+    if kr_queue_count(st) > 0 { rt_load_current_track(rt) }
+    u64 astk = rt_mmap(65536)
+    u64 mstk = rt_mmap(65536)
+    u64 sstk = rt_mmap(65536)
+    kr_spawn_thread(fn_addr("kr_audio_thread"), rt, astk + 65536)
+    kr_spawn_thread(fn_addr("kr_mpris_thread"), rt, mstk + 65536)
+    kr_spawn_thread(fn_addr("kr_sync_thread"),  rt, sstk + 65536)
+
+    u64 ts = rt + 0x400
+    u64 last_t  = rt_now_ms(ts)
+    u64 start_t = last_t
+
+    while load64(rt + 0x00) == 0 {
+        u64 t_now = rt_now_ms(ts)
+        u64 dt    = t_now - last_t
+        last_t    = t_now
+
+        kr_lock(rt + 0x28)
+        u64 rate = load64(rt + 0x90)
+        u64 pos_ms = 0
+        if rate > 0 { pos_ms = (load64(rt + 0xA0) * 1000) / rate }
+        u64 dur_ms  = load64(rt + 0x98)
+        u64 playing = load64(rt + 0x08)
+        u64 ended   = load64(rt + 0xA8)
+        if ended != 0 { store64(rt + 0xA8, 0) }
+        u64 rms_q8  = load64(rt + 0xB8)
+        kr_unlock(rt + 0x28)
+
+        u64 mcmd = load64(rt + 0x10)
+        if mcmd != 0 { store64(rt + 0x10, 0) }
+
+        // Hot-reload lyrics if background Whisper auto-sync just finished the active track!
+        u64 synced_tid = atomic_load(rt + 0xD8)
+        if synced_tid != 0 {
+            atomic_store(rt + 0xD8, 0)
+            if kr_queue_count(st) > 0 && kr_queue_slot_track(st, kr_queue_cur_slot(st)) == (synced_tid - 1) {
+                rt_reload_current_lyrics(rt)
+            }
+        }
+
+        store64(ui + 0x48, pos_ms)
+        store64(ui + 0x50, dur_ms)
+        store64(ui + 0x58, playing)
+        store64(ui + 0x60, load64(rt + 0xB0))
+        store64(ui + 0x68, rms_q8)
+        store64(ui + 0x70, t_now - start_t)
+        store64(ui + 0x78, dt)
+        store64(ui + 0x80, t_now)
+        store64(ui + 0x88, mcmd)
+        store64(ui + 0x90, ended)
+
+        kr_app_step(ui)
+
+        u64 flags = load64(ui + 0xC0)
+        if (flags & 1) != 0 { store64(rt + 0x00, 1); break }
+        if (flags & 2) != 0 {
+            u64 nw = load64(ui + 0xC8)
+            u64 nh = load64(ui + 0xD0)
+            if nw * nh * 4 <= fb_bytes {
+                win_w = nw; win_h = nh
+                store64(ui + 0x20, win_w)
+                store64(ui + 0x28, win_h)
+            }
+        }
+        if (flags & 4) != 0 {
+            kr_lock(rt + 0x28)
+            store64(rt + 0x08, 1 - load64(rt + 0x08))
+            kr_unlock(rt + 0x28)
+        }
+        if (flags & 8) != 0 {
+            u64 pv = load64(ui + 0xD8)
+            kr_lock(rt + 0x28)
+            if pv == 2 {
+                store64(rt + 0x08, 0)
+                store64(rt + 0xA0, 0)
+                store64(rt + 0x88, 0)
+            } else {
+                if pv != 0 { store64(rt + 0x08, 1) } else { store64(rt + 0x08, 0) }
+            }
+            kr_unlock(rt + 0x28)
+        }
+        if (flags & 16) != 0 { rt_load_current_track(rt) }
+        if (flags & 32) != 0 { rt_seek_to_ms(rt, load64(ui + 0xE0)) }
+        if (flags & 64) != 0 { store64(rt + 0xB0, load64(ui + 0xE8)) }
+        if (flags & 128) != 0 { rt_save_current_lrc(rt) }
+
+        store64(ui + 0x58, load64(rt + 0x08))
+        store64(ui + 0x60, load64(rt + 0xB0))
+
+        kr_app_render(ui)
+        if kr_x11_present(xw, fb, win_w, win_h) < 0 { store64(rt + 0x00, 1) }
+        rt_sleep_ms(ts, 16)
+    }
+
+    kr_x11_close(xw)
+    syscall_raw(231, 0, 0, 0, 0, 0, 0)
+}

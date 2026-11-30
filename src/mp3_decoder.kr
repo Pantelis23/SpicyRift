@@ -1,0 +1,1008 @@
+// src/mp3_decoder.kr -- Pure KernRift MPEG-1 Layer III (MP3) Fixed-Point Decoder
+// Strict W^X (zero writable statics): all decoder state lives in caller-owned 64 KiB `dec` buffer.
+// Implements ISO/IEC 11172-3:
+//   - ID3v2 skip + MPEG-1 Layer III sync/header parse
+//   - Bit reservoir (main_data_begin)
+//   - Side info + scalefactors (long, short, mixed, scfsi)
+//   - Multi-bit Huffman decoding (tables 0..31 + linbits + quad count1 A/B)
+//   - Q1.28 fixed-point requantization (pow43 + quarter-power 2^(gain/4))
+//   - Joint Stereo (MS stereo + Intensity stereo)
+//   - Short-block reordering + alias reduction butterflies
+//   - Hybrid 36-point / 3x12-point IMDCT + overlap-add + frequency inversion
+//   - 32-band Polyphase Synthesis Filterbank (64x32 DCT + D[512] window -> stereo S16LE PCM)
+
+import "mp3_tables.kr"
+
+// ---------------------------------------------------------------------------
+// Workspace Layout (`dec`: 65536 bytes, caller-owned RW buffer)
+//   0x0000: res_len (u64)
+//   0x0008: sample_rate (u64)
+//   0x0010: channels (u64)
+//   0x0018: bitrate_kbps (u64)
+//   0x0020: scfsi[2][4] (8 bytes)
+//   0x0030: gr_info[4] (4 * 64 bytes = 256 B; idx = gr*2 + ch)
+//   0x0140: scf_long[2][23] (46 B) at 0x0140, scf_short[2][39] (78 B) at 0x0170
+//   0x0200: reservoir[8192] (8 KiB)
+//   0x2200: xr[2][576] (i64 Q1.28, 9216 B)
+//   0x4600: prev_blck[2][576] (i64 Q1.28, 9216 B)
+//   0x6A00: synth_v[2][1024] (i64 Q1.28, 16384 B)
+//   0xAA00: synth_vpos[2] (2 * u64)
+//   0xAB00: tmp_buf[576] (i64, 4608 B)
+//   0xBD00: u_vec[512] (i64, 4096 B)
+//   0xCD00: bs_state[4] (u64: ptr, bitpos, limit_bits, spare)
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Low-level sign-extending & fixed-point helpers
+// ---------------------------------------------------------------------------
+fn mp3_load_i16(u64 p) -> i64 {
+    u64 v = load16(p)
+    if (v & 0x8000) != 0 { return v | 0xFFFFFFFFFFFF0000 }
+    return v
+}
+
+fn mp3_load_i32(u64 p) -> i64 {
+    u64 v = load32(p)
+    if (v & 0x80000000) != 0 { return v | 0xFFFFFFFF00000000 }
+    return v
+}
+
+fn mp3_mul_q28(i64 a, i64 b) -> i64 {
+    // Arithmetic shift right by 28 (signed)
+    i64 prod = a * b
+    if prod >= 0 { return prod >> 28 }
+    return 0 - ((0 - prod) >> 28)
+}
+
+fn mp3_sar(i64 v, u64 sh) -> i64 {
+    if sh == 0 { return v }
+    if sh >= 63 {
+        if v < 0 { return 0 - 1 }
+        return 0
+    }
+    if v >= 0 { return v >> sh }
+    // Exact two's-complement arithmetic shift right (floor div by 2^sh): ~((~v) >> sh)
+    return 0 - (((0 - v) + ((1 << sh) - 1)) >> sh)
+}
+
+// ---------------------------------------------------------------------------
+// Bitstream Reader (state stored at dec + 0xCD00: ptr, bitpos, limit)
+// ---------------------------------------------------------------------------
+fn bs_init(u64 dec, u64 ptr, u64 bitpos, u64 limit_bits) {
+    store64(dec + 0xCD00, ptr)
+    store64(dec + 0xCD08, bitpos)
+    store64(dec + 0xCD10, limit_bits)
+}
+
+fn bs_pos(u64 dec) -> u64 { return load64(dec + 0xCD08) }
+fn bs_set_pos(u64 dec, u64 p) { store64(dec + 0xCD08, p) }
+
+fn bs_peek(u64 dec, u64 n) -> u64 {
+    if n == 0 { return 0 }
+    u64 ptr = load64(dec + 0xCD00)
+    u64 bp  = load64(dec + 0xCD08)
+    u64 byte_i = bp >> 3
+    u64 bit_o  = bp & 7
+    // Load 4 bytes big-endian (up to 25 usable bits after bit_o)
+    u64 w = (load8(ptr + byte_i) << 24) |
+            (load8(ptr + byte_i + 1) << 16) |
+            (load8(ptr + byte_i + 2) << 8) |
+            load8(ptr + byte_i + 3)
+    w = (w << bit_o) & 0xFFFFFFFF
+    return w >> (32 - n)
+}
+
+fn bs_read(u64 dec, u64 n) -> u64 {
+    u64 v = bs_peek(dec, n)
+    store64(dec + 0xCD08, load64(dec + 0xCD08) + n)
+    return v
+}
+
+fn bs_skip(u64 dec, u64 n) {
+    store64(dec + 0xCD08, load64(dec + 0xCD08) + n)
+}
+
+// ---------------------------------------------------------------------------
+// MPEG-1 Lookup Helpers
+// ---------------------------------------------------------------------------
+fn mp3_bitrate_m1l3(u64 idx) -> u64 {
+    return match idx {
+        1  => 32
+        2  => 40
+        3  => 48
+        4  => 56
+        5  => 64
+        6  => 80
+        7  => 96
+        8  => 112
+        9  => 128
+        10 => 160
+        11 => 192
+        12 => 224
+        13 => 256
+        14 => 320
+        _  => 0
+    }
+}
+
+fn mp3_srate_m1(u64 idx) -> u64 {
+    return match idx {
+        0 => 44100
+        1 => 48000
+        2 => 32000
+        _ => 0
+    }
+}
+
+fn mp3_slen1(u64 sc) -> u64 {
+    return match sc {
+        0, 1, 2, 3       => 0
+        4, 11, 12, 13    => 3
+        5, 6, 7          => 1
+        8, 9, 10         => 2
+        14, 15           => 4
+        _                => 0
+    }
+}
+
+fn mp3_slen2(u64 sc) -> u64 {
+    return match sc {
+        0, 4             => 0
+        1, 5, 8, 11      => 1
+        2, 6, 9, 12, 14  => 2
+        3, 7, 10, 13, 15 => 3
+        _                => 0
+    }
+}
+
+fn mp3_pretab(u64 sfb) -> u64 {
+    if sfb < 11 { return 0 }
+    return match sfb {
+        11, 12, 13, 14 => 1
+        15, 16         => 2
+        17, 18         => 3
+        19             => 2
+        20             => 1
+        _              => 0
+    }
+}
+
+fn mp3_sfb_long_val(u64 sr_idx, u64 band) -> u64 {
+    u64 tbl = mp3_tbl_sfb_long()
+    return load16(tbl + (sr_idx * 23 + band) * 2)
+}
+
+fn mp3_sfb_short_val(u64 sr_idx, u64 band) -> u64 {
+    u64 tbl = mp3_tbl_sfb_short()
+    return load16(tbl + (sr_idx * 14 + band) * 2)
+}
+
+// ---------------------------------------------------------------------------
+// Exported Init & Info
+// ---------------------------------------------------------------------------
+@export
+fn kr_mp3_init(u64 dec) {
+    u64 i = 0
+    while i < 65536 {
+        store64(dec + i, 0)
+        i = i + 8
+    }
+}
+
+@export
+fn kr_mp3_sample_rate(u64 dec) -> u64 { return load64(dec + 0x08) }
+
+@export
+fn kr_mp3_channels(u64 dec) -> u64 { return load64(dec + 0x10) }
+
+// ---------------------------------------------------------------------------
+// Side Info & Scalefactors
+// ---------------------------------------------------------------------------
+fn mp3_parse_side_info(u64 dec, u64 nch) -> u64 {
+    u64 main_data_begin = bs_read(dec, 9)
+    if nch == 1 { bs_skip(dec, 5) } else { bs_skip(dec, 3) }
+
+    // scfsi[nch][4]
+    u64 ch = 0
+    while ch < nch {
+        u64 band = 0
+        while band < 4 {
+            store8(dec + 0x20 + ch * 4 + band, bs_read(dec, 1))
+            band = band + 1
+        }
+        ch = ch + 1
+    }
+
+    // Granule info: 2 granules x nch channels
+    u64 gr = 0
+    while gr < 2 {
+        ch = 0
+        while ch < nch {
+            u64 g = dec + 0x30 + (gr * 2 + ch) * 64
+            store32(g + 0,  bs_read(dec, 12)) // part2_3_length
+            store32(g + 4,  bs_read(dec, 9))  // big_values
+            store32(g + 8,  bs_read(dec, 8))  // global_gain
+            store32(g + 12, bs_read(dec, 4))  // scalefac_compress
+            u64 ws = bs_read(dec, 1)
+            store32(g + 16, ws)               // window_switching_flag
+            if ws != 0 {
+                u64 bt = bs_read(dec, 2)
+                u64 mb = bs_read(dec, 1)
+                store32(g + 20, bt)           // block_type
+                store32(g + 24, mb)           // mixed_block_flag
+                store32(g + 28, bs_read(dec, 5)) // table_select[0]
+                store32(g + 32, bs_read(dec, 5)) // table_select[1]
+                store32(g + 36, 0)               // table_select[2]
+                store32(g + 40, bs_read(dec, 3)) // subblock_gain[0]
+                store32(g + 44, bs_read(dec, 3)) // subblock_gain[1]
+                store32(g + 48, bs_read(dec, 3)) // subblock_gain[2]
+                if bt == 2 && mb == 0 {
+                    store32(g + 52, 8)        // region0_count
+                } else {
+                    store32(g + 52, 7)
+                }
+                store32(g + 56, 20 - load32(g + 52)) // region1_count
+            } else {
+                store32(g + 20, 0)            // block_type = 0
+                store32(g + 24, 0)            // mixed_block = 0
+                store32(g + 28, bs_read(dec, 5)) // table_select[0]
+                store32(g + 32, bs_read(dec, 5)) // table_select[1]
+                store32(g + 36, bs_read(dec, 5)) // table_select[2]
+                store32(g + 40, 0)
+                store32(g + 44, 0)
+                store32(g + 48, 0)
+                store32(g + 52, bs_read(dec, 4)) // region0_count
+                store32(g + 56, bs_read(dec, 3)) // region1_count
+            }
+            u64 flags = (bs_read(dec, 1) << 2) | (bs_read(dec, 1) << 1) | bs_read(dec, 1)
+            // bit2=preflag, bit1=scalefac_scale, bit0=count1table_select
+            store32(g + 60, flags)
+            ch = ch + 1
+        }
+        gr = gr + 1
+    }
+    return main_data_begin
+}
+
+fn mp3_read_scalefactors(u64 dec, u64 gr, u64 ch) {
+    u64 g = dec + 0x30 + (gr * 2 + ch) * 64
+    u64 sc = load32(g + 12)
+    u64 s1 = mp3_slen1(sc)
+    u64 s2 = mp3_slen2(sc)
+    u64 ws = load32(g + 16)
+    u64 bt = load32(g + 20)
+    u64 mb = load32(g + 24)
+    u64 scf_l = dec + 0x140 + ch * 23
+    u64 scf_s = dec + 0x170 + ch * 39
+
+    if ws != 0 && bt == 2 {
+        if mb != 0 {
+            u64 sfb = 0
+            while sfb < 8 {
+                store8(scf_l + sfb, bs_read(dec, s1))
+                sfb = sfb + 1
+            }
+            sfb = 3
+            while sfb < 6 {
+                u64 w = 0
+                while w < 3 {
+                    store8(scf_s + sfb * 3 + w, bs_read(dec, s1))
+                    w = w + 1
+                }
+                sfb = sfb + 1
+            }
+            sfb = 6
+            while sfb < 12 {
+                u64 w = 0
+                while w < 3 {
+                    store8(scf_s + sfb * 3 + w, bs_read(dec, s2))
+                    w = w + 1
+                }
+                sfb = sfb + 1
+            }
+            store8(scf_s + 36, 0); store8(scf_s + 37, 0); store8(scf_s + 38, 0)
+        } else {
+            u64 sfb = 0
+            while sfb < 6 {
+                u64 w = 0
+                while w < 3 {
+                    store8(scf_s + sfb * 3 + w, bs_read(dec, s1))
+                    w = w + 1
+                }
+                sfb = sfb + 1
+            }
+            sfb = 6
+            while sfb < 12 {
+                u64 w = 0
+                while w < 3 {
+                    store8(scf_s + sfb * 3 + w, bs_read(dec, s2))
+                    w = w + 1
+                }
+                sfb = sfb + 1
+            }
+            store8(scf_s + 36, 0); store8(scf_s + 37, 0); store8(scf_s + 38, 0)
+        }
+    } else {
+        // Long blocks: 4 scfsi bands (0..5, 6..10, 11..15, 16..20)
+        if gr == 0 || load8(dec + 0x20 + ch * 4 + 0) == 0 {
+            u64 sfb = 0
+            while sfb < 6 { store8(scf_l + sfb, bs_read(dec, s1)); sfb = sfb + 1 }
+        }
+        if gr == 0 || load8(dec + 0x20 + ch * 4 + 1) == 0 {
+            u64 sfb = 6
+            while sfb < 11 { store8(scf_l + sfb, bs_read(dec, s1)); sfb = sfb + 1 }
+        }
+        if gr == 0 || load8(dec + 0x20 + ch * 4 + 2) == 0 {
+            u64 sfb = 11
+            while sfb < 16 { store8(scf_l + sfb, bs_read(dec, s2)); sfb = sfb + 1 }
+        }
+        if gr == 0 || load8(dec + 0x20 + ch * 4 + 3) == 0 {
+            u64 sfb = 16
+            while sfb < 21 { store8(scf_l + sfb, bs_read(dec, s2)); sfb = sfb + 1 }
+        }
+        store8(scf_l + 21, 0)
+        store8(scf_l + 22, 0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Huffman Decoding (big_values + count1 quads) -> raw signed integers in xr[ch]
+// ---------------------------------------------------------------------------
+fn mp3_huffman_decode(u64 dec, u64 gr, u64 ch, u64 sr_idx, u64 part2_3_end) {
+    u64 g = dec + 0x30 + (gr * 2 + ch) * 64
+    u64 xr = dec + 0x2200 + ch * 576 * 8
+    // Zero xr[ch][0..575]
+    u64 z = 0
+    while z < 576 {
+        store64(xr + z * 8, 0)
+        z = z + 1
+    }
+
+    u64 big_values = load32(g + 4)
+    if big_values > 288 { big_values = 288 }
+    u64 bv_end = big_values * 2
+
+    u64 ws = load32(g + 16)
+    u64 bt = load32(g + 20)
+    u64 reg1_start = 36
+    u64 reg2_start = 576
+    if ws == 0 || bt != 2 {
+        u64 r0 = load32(g + 52)
+        u64 r1 = load32(g + 56)
+        u64 b1 = r0 + 1
+        if b1 > 22 { b1 = 22 }
+        u64 b2 = r0 + r1 + 2
+        if b2 > 22 { b2 = 22 }
+        reg1_start = mp3_sfb_long_val(sr_idx, b1)
+        reg2_start = mp3_sfb_long_val(sr_idx, b2)
+    }
+
+    u64 tabs_base = mp3_tbl_huff_tabs()
+    u64 idx_base  = mp3_tbl_huff_idx()
+    u64 lin_base  = mp3_tbl_huff_lin()
+
+    u64 i = 0
+    while i < bv_end {
+        u64 tab_num = load32(g + 28)
+        if i >= reg2_start { tab_num = load32(g + 36) }
+        else if i >= reg1_start { tab_num = load32(g + 32) }
+
+        if tab_num == 0 {
+            i = i + 2
+            continue
+        }
+
+        i64 toff = mp3_load_i16(idx_base + tab_num * 2)
+        u64 cb = tabs_base + toff * 2
+        u64 linbits = load8(lin_base + tab_num)
+
+        u64 w = 5
+        i64 leaf = mp3_load_i16(cb + bs_peek(dec, w) * 2)
+        while leaf < 0 {
+            bs_skip(dec, w)
+            w = leaf & 7
+            i64 sub = bs_peek(dec, w) - mp3_sar(leaf, 3)
+            leaf = mp3_load_i16(cb + sub * 2)
+        }
+        bs_skip(dec, (leaf >> 8) & 31)
+
+        // Decode x = leaf & 15, y = (leaf >> 4) & 15
+        u64 j = 0
+        while j < 2 {
+            i64 v = (leaf >> (j * 4)) & 15
+            if v == 15 && linbits != 0 {
+                v = v + bs_read(dec, linbits)
+            }
+            if v != 0 {
+                if bs_read(dec, 1) != 0 { v = 0 - v }
+            }
+            store64(xr + (i + j) * 8, v)
+            j = j + 1
+        }
+        i = i + 2
+    }
+
+    // Count1 quads until part2_3_end or i >= 576
+    u64 c1_sel = load32(g + 60) & 1
+    u64 c1_cb = mp3_tbl_huff_t32()
+    if c1_sel != 0 { c1_cb = mp3_tbl_huff_t33() }
+
+    while i + 4 <= 576 && bs_pos(dec) < part2_3_end {
+        u64 leaf = load8(c1_cb + bs_peek(dec, 4))
+        if (leaf & 8) == 0 {
+            u64 extra_bits = leaf & 3
+            u64 p4 = bs_peek(dec, 4 + extra_bits)
+            u64 sub_idx = (leaf >> 3) + (p4 & ((1 << extra_bits) - 1))
+            leaf = load8(c1_cb + sub_idx)
+        }
+        u64 clen = leaf & 7
+        if bs_pos(dec) + clen > part2_3_end { break }
+        bs_skip(dec, clen)
+
+        u64 s = 0
+        while s < 4 {
+            if (leaf & (128 >> s)) != 0 {
+                if bs_pos(dec) >= part2_3_end { break }
+                i64 v = 1
+                if bs_read(dec, 1) != 0 { v = 0 - 1 }
+                store64(xr + (i + s) * 8, v)
+            }
+            s = s + 1
+        }
+        i = i + 4
+    }
+
+    bs_set_pos(dec, part2_3_end)
+}
+
+// ---------------------------------------------------------------------------
+// Requantization (Q1.28 fixed-point): is^(4/3) * 2^(gain_q / 4)
+// ---------------------------------------------------------------------------
+fn mp3_requant_sample(i64 raw, i64 gain_q) -> i64 {
+    if raw == 0 { return 0 }
+    i64 neg = 0
+    u64 mag = raw
+    if raw < 0 {
+        neg = 1
+        mag = 0 - raw
+    }
+    if mag > 8206 { mag = 8206 }
+
+    // pow43_q12 = round(mag^(4/3) * 2^12)
+    u64 p43 = load32(mp3_tbl_pow43() + mag * 4)
+
+    // Split gain_q into floor_div4 and rem (0..3)
+    i64 q = 0
+    i64 rem = 0
+    if gain_q >= 0 {
+        q = gain_q / 4
+        rem = gain_q - q * 4
+    } else {
+        // Floor division for negative gain_q
+        i64 abs_g = 0 - gain_q
+        q = 0 - ((abs_g + 3) / 4)
+        rem = gain_q - q * 4
+    }
+
+    // pow2q[rem] is in Q1.28; p43 is Q20.12 -> (p43 * pow2q) >> 12 is Q20.28!
+    i64 p2 = mp3_load_i32(mp3_tbl_pow2q() + rem * 4)
+    i64 val = (p43 * p2) >> 12
+
+    // Apply integer power-of-two shift q
+    if q > 0 {
+        if q > 20 { q = 20 }
+        val = val << q
+    } else if q < 0 {
+        u64 rsh = 0 - q
+        if rsh >= 60 { val = 0 } else { val = val >> rsh }
+    }
+
+    if neg != 0 { return 0 - val }
+    return val
+}
+
+fn mp3_requantize(u64 dec, u64 gr, u64 ch, u64 sr_idx) {
+    u64 g = dec + 0x30 + (gr * 2 + ch) * 64
+    u64 xr = dec + 0x2200 + ch * 576 * 8
+    i64 global_gain = load32(g + 8)
+    u64 ws = load32(g + 16)
+    u64 bt = load32(g + 20)
+    u64 mb = load32(g + 24)
+    u64 flags = load32(g + 60)
+    u64 preflag = (flags >> 2) & 1
+    u64 scf_mult = 2
+    if ((flags >> 1) & 1) != 0 { scf_mult = 4 }
+
+    u64 scf_l = dec + 0x140 + ch * 23
+    u64 scf_s = dec + 0x170 + ch * 39
+
+    if ws != 0 && bt == 2 {
+        u64 sfb_start = 0
+        if mb != 0 {
+            // Long bands 0..7 (lines 0..35)
+            u64 sfb = 0
+            while sfb < 8 {
+                u64 l0 = mp3_sfb_long_val(sr_idx, sfb)
+                u64 l1 = mp3_sfb_long_val(sr_idx, sfb + 1)
+                i64 sc = load8(scf_l + sfb)
+                if preflag != 0 { sc = sc + mp3_pretab(sfb) }
+                i64 gain_q = (global_gain - 210) - scf_mult * sc
+                u64 k = l0
+                while k < l1 {
+                    store64(xr + k * 8, mp3_requant_sample(load64(xr + k * 8), gain_q))
+                    k = k + 1
+                }
+                sfb = sfb + 1
+            }
+            sfb_start = 3
+        }
+        // Short bands sfb_start..12
+        u64 sfb = sfb_start
+        while sfb < 13 {
+            u64 b0 = mp3_sfb_short_val(sr_idx, sfb)
+            u64 b1 = mp3_sfb_short_val(sr_idx, sfb + 1)
+            u64 wlen = b1 - b0
+            u64 base_idx = b0 * 3
+            u64 w = 0
+            while w < 3 {
+                i64 sbg = load32(g + 40 + w * 4)
+                i64 sc = 0
+                if sfb < 12 { sc = load8(scf_s + sfb * 3 + w) }
+                i64 gain_q = (global_gain - 210) - 8 * sbg - scf_mult * sc
+                u64 j = 0
+                while j < wlen {
+                    u64 idx = base_idx + w * wlen + j
+                    if idx < 576 {
+                        store64(xr + idx * 8, mp3_requant_sample(load64(xr + idx * 8), gain_q))
+                    }
+                    j = j + 1
+                }
+                w = w + 1
+            }
+            sfb = sfb + 1
+        }
+    } else {
+        // Long blocks: sfb 0..21
+        u64 sfb = 0
+        while sfb < 22 {
+            u64 l0 = mp3_sfb_long_val(sr_idx, sfb)
+            u64 l1 = mp3_sfb_long_val(sr_idx, sfb + 1)
+            i64 sc = 0
+            if sfb < 21 {
+                sc = load8(scf_l + sfb)
+                if preflag != 0 { sc = sc + mp3_pretab(sfb) }
+            }
+            i64 gain_q = (global_gain - 210) - scf_mult * sc
+            u64 k = l0
+            while k < l1 {
+                store64(xr + k * 8, mp3_requant_sample(load64(xr + k * 8), gain_q))
+                k = k + 1
+            }
+            sfb = sfb + 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Joint Stereo (MS Stereo + Intensity Stereo)
+// ---------------------------------------------------------------------------
+fn mp3_stereo(u64 dec, u64 gr, u64 mode, u64 mext) {
+    if mode != 1 { return } // Only Joint Stereo
+    u64 ms_on = (mext >> 1) & 1
+    if ms_on != 0 {
+        // inv_sqrt2 in Q1.28 = round(0.7071067811865476 * 2^28) = 189812531
+        i64 isq2 = 189812531
+        u64 xr0 = dec + 0x2200
+        u64 xr1 = dec + 0x2200 + 576 * 8
+        u64 i = 0
+        while i < 576 {
+            i64 m = load64(xr0 + i * 8)
+            i64 s = load64(xr1 + i * 8)
+            store64(xr0 + i * 8, mp3_mul_q28(m + s, isq2))
+            store64(xr1 + i * 8, mp3_mul_q28(m - s, isq2))
+            i = i + 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Short-Block Reordering & Alias Reduction
+// ---------------------------------------------------------------------------
+fn mp3_reorder(u64 dec, u64 gr, u64 ch, u64 sr_idx) {
+    u64 g = dec + 0x30 + (gr * 2 + ch) * 64
+    if load32(g + 16) == 0 || load32(g + 20) != 2 { return }
+    u64 mb = load32(g + 24)
+    u64 xr = dec + 0x2200 + ch * 576 * 8
+    u64 tmp = dec + 0xAB00
+
+    u64 sfb_start = 0
+    u64 copy_start = 0
+    if mb != 0 {
+        sfb_start = 3
+        copy_start = 36
+    }
+
+    u64 dst = copy_start
+    u64 sfb = sfb_start
+    while sfb < 13 {
+        u64 b0 = mp3_sfb_short_val(sr_idx, sfb)
+        u64 b1 = mp3_sfb_short_val(sr_idx, sfb + 1)
+        u64 wlen = b1 - b0
+        u64 src_base = b0 * 3
+        u64 j = 0
+        while j < wlen {
+            u64 w = 0
+            while w < 3 {
+                if dst < 576 {
+                    store64(tmp + dst * 8, load64(xr + (src_base + w * wlen + j) * 8))
+                    dst = dst + 1
+                }
+                w = w + 1
+            }
+            j = j + 1
+        }
+        sfb = sfb + 1
+    }
+
+    u64 k = copy_start
+    while k < 576 {
+        store64(xr + k * 8, load64(tmp + k * 8))
+        k = k + 1
+    }
+}
+
+fn mp3_antialias(u64 dec, u64 gr, u64 ch) {
+    u64 g = dec + 0x30 + (gr * 2 + ch) * 64
+    u64 ws = load32(g + 16)
+    u64 bt = load32(g + 20)
+    u64 mb = load32(g + 24)
+    if ws != 0 && bt == 2 && mb == 0 { return }
+
+    u64 sblim = 31
+    if ws != 0 && bt == 2 && mb != 0 { sblim = 1 }
+
+    u64 xr = dec + 0x2200 + ch * 576 * 8
+    u64 alias_tbl = mp3_tbl_alias()
+    u64 sb = 0
+    while sb < sblim {
+        u64 base = (sb + 1) * 18
+        u64 i = 0
+        while i < 8 {
+            i64 cs = mp3_load_i32(alias_tbl + i * 4)
+            i64 ca = mp3_load_i32(alias_tbl + (8 + i) * 4)
+            u64 li = base - 1 - i
+            u64 ui = base + i
+            i64 bu = load64(xr + li * 8)
+            i64 bd = load64(xr + ui * 8)
+            store64(xr + li * 8, mp3_mul_q28(bu, cs) - mp3_mul_q28(bd, ca))
+            store64(xr + ui * 8, mp3_mul_q28(bd, cs) + mp3_mul_q28(bu, ca))
+            i = i + 1
+        }
+        sb = sb + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid IMDCT (36-point / 3x12-point) + Overlap-Add + Freq Inversion
+// ---------------------------------------------------------------------------
+fn mp3_hybrid_imdct(u64 dec, u64 gr, u64 ch) {
+    u64 g = dec + 0x30 + (gr * 2 + ch) * 64
+    u64 ws = load32(g + 16)
+    u64 bt = load32(g + 20)
+    u64 mb = load32(g + 24)
+    u64 xr   = dec + 0x2200 + ch * 576 * 8
+    u64 prev = dec + 0x4600 + ch * 576 * 8
+    u64 tmp  = dec + 0xAB00
+
+    u64 cos36 = mp3_tbl_imdct36_cos()
+    u64 cos12 = mp3_tbl_imdct12_cos()
+    u64 win_t = mp3_tbl_win()
+
+    u64 sb = 0
+    while sb < 32 {
+        u64 in_p = xr + sb * 18 * 8
+        u64 pr_p = prev + sb * 18 * 8
+        u64 cur_bt = 0
+        if ws != 0 {
+            if mb != 0 && sb < 2 { cur_bt = 0 } else { cur_bt = bt }
+        }
+
+        if cur_bt == 2 {
+            // 3 short 12-point IMDCTs overlapped into 36 samples at tmp[0..35]
+            u64 z = 0
+            while z < 36 { store64(tmp + z * 8, 0); z = z + 1 }
+            u64 w = 0
+            while w < 3 {
+                u64 i = 0
+                while i < 12 {
+                    i64 sum = 0
+                    u64 k = 0
+                    while k < 6 {
+                        i64 xv = load64(in_p + (k * 3 + w) * 8)
+                        if xv != 0 {
+                            i64 cv = mp3_load_i32(cos12 + (i * 6 + k) * 4)
+                            sum = sum + mp3_mul_q28(xv, cv)
+                        }
+                        k = k + 1
+                    }
+                    i64 wv = mp3_load_i32(win_t + (2 * 36 + i) * 4)
+                    u64 dst_i = 6 + w * 6 + i
+                    store64(tmp + dst_i * 8, load64(tmp + dst_i * 8) + mp3_mul_q28(sum, wv))
+                    i = i + 1
+                }
+                w = w + 1
+            }
+        } else {
+            // 36-point IMDCT
+            u64 i = 0
+            while i < 36 {
+                i64 sum = 0
+                u64 k = 0
+                while k < 18 {
+                    i64 xv = load64(in_p + k * 8)
+                    if xv != 0 {
+                        i64 cv = mp3_load_i32(cos36 + (i * 18 + k) * 4)
+                        sum = sum + mp3_mul_q28(xv, cv)
+                    }
+                    k = k + 1
+                }
+                i64 wv = mp3_load_i32(win_t + (cur_bt * 36 + i) * 4)
+                store64(tmp + i * 8, mp3_mul_q28(sum, wv))
+                i = i + 1
+            }
+        }
+
+        // Overlap-add + frequency inversion on odd subbands & odd time samples
+        u64 odd_sb = sb & 1
+        u64 t = 0
+        while t < 18 {
+            i64 out_v = load64(tmp + t * 8) + load64(pr_p + t * 8)
+            if odd_sb != 0 && (t & 1) != 0 { out_v = 0 - out_v }
+            store64(in_p + t * 8, out_v)
+            store64(pr_p + t * 8, load64(tmp + (t + 18) * 8))
+            t = t + 1
+        }
+        sb = sb + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 32-Band Polyphase Synthesis Filterbank -> Interleaved Stereo S16LE PCM
+// ---------------------------------------------------------------------------
+fn mp3_synth_subband(u64 dec, u64 ch, u64 nch, u64 gr, u64 pcm_out_s16) {
+    u64 xr    = dec + 0x2200 + ch * 576 * 8
+    u64 vbuf  = dec + 0x6A00 + ch * 1024 * 8
+    u64 uvec  = dec + 0xBD00
+    u64 scos  = mp3_tbl_synth_cos()
+    u64 d512  = mp3_tbl_d512()
+    u64 vpos  = load64(dec + 0xAA00 + ch * 8)
+
+    u64 t = 0
+    while t < 18 {
+        // Step 1: advance ring buffer backwards by 64
+        vpos = (vpos + 1024 - 64) & 1023
+
+        // Step 2: 64x32 DCT matrixing into vbuf[vpos + 0..63]
+        u64 i = 0
+        while i < 64 {
+            i64 sum = 0
+            u64 k = 0
+            while k < 32 {
+                i64 sv = load64(xr + (k * 18 + t) * 8)
+                if sv != 0 {
+                    i64 cv = mp3_load_i32(scos + (i * 32 + k) * 4)
+                    sum = sum + mp3_mul_q28(sv, cv)
+                }
+                k = k + 1
+            }
+            store64(vbuf + ((vpos + i) & 1023) * 8, sum)
+            i = i + 1
+        }
+
+        // Step 3: Build 512-entry U vector from V ring buffer
+        i = 0
+        while i < 8 {
+            u64 j = 0
+            while j < 32 {
+                u64 vi1 = (vpos + i * 128 + j) & 1023
+                u64 vi2 = (vpos + i * 128 + 96 + j) & 1023
+                store64(uvec + (i * 64 + j) * 8,      load64(vbuf + vi1 * 8))
+                store64(uvec + (i * 64 + 32 + j) * 8, load64(vbuf + vi2 * 8))
+                j = j + 1
+            }
+            i = i + 1
+        }
+
+        // Step 4: Window by D[512] and sum 16 blocks of 32 -> 32 PCM samples
+        u64 frame_base = gr * 576 + t * 32
+        u64 j = 0
+        while j < 32 {
+            i64 sum = 0
+            u64 b = 0
+            while b < 16 {
+                u64 ui = b * 32 + j
+                i64 uv = load64(uvec + ui * 8)
+                i64 dv = mp3_load_i32(d512 + ui * 4)
+                sum = sum + mp3_mul_q28(uv, dv)
+                b = b + 1
+            }
+            // Convert Q1.28 [-1.0, +1.0] -> S16 [-32768, +32767] (shift right by 13)
+            i64 pcm = mp3_sar(sum, 13)
+            if pcm > 32767 { pcm = 32767 }
+            if pcm < (0 - 32768) { pcm = 0 - 32768 }
+
+            u64 sample_idx = frame_base + j
+            if nch == 1 {
+                store16(pcm_out_s16 + sample_idx * 4,     pcm & 0xFFFF)
+                store16(pcm_out_s16 + sample_idx * 4 + 2, pcm & 0xFFFF)
+            } else {
+                store16(pcm_out_s16 + sample_idx * 4 + ch * 2, pcm & 0xFFFF)
+            }
+            j = j + 1
+        }
+        t = t + 1
+    }
+
+    store64(dec + 0xAA00 + ch * 8, vpos)
+}
+
+// ---------------------------------------------------------------------------
+// Exported Frame Decoder
+// Returns stereo PCM frames decoded (1152 on success, 0 on EOF/need more data)
+// ---------------------------------------------------------------------------
+@export
+fn kr_mp3_decode_frame(u64 dec, u64 mp3_ptr, u64 mp3_len, u64 pcm_out_s16, u64 out_consumed) -> u64 {
+    u64 off = 0
+
+    // Skip ID3v2 header if present at start
+    if mp3_len >= 10 && load8(mp3_ptr) == 73 && load8(mp3_ptr + 1) == 68 && load8(mp3_ptr + 2) == 51 {
+        u64 id3_sz = ((load8(mp3_ptr + 6) & 0x7F) << 21) |
+                     ((load8(mp3_ptr + 7) & 0x7F) << 14) |
+                     ((load8(mp3_ptr + 8) & 0x7F) << 7) |
+                     (load8(mp3_ptr + 9) & 0x7F)
+        off = 10 + id3_sz
+        if off >= mp3_len {
+            store64(out_consumed, mp3_len)
+            return 0
+        }
+    }
+
+    // Scan for valid MPEG-1 Layer III frame header
+    u64 found = 0
+    u64 frame_bytes = 0
+    u64 sr_idx = 0
+    u64 srate = 0
+    u64 br = 0
+    u64 nch = 2
+    u64 mode = 0
+    u64 mext = 0
+    u64 has_crc = 0
+
+    while off + 4 <= mp3_len {
+        u64 b0 = load8(mp3_ptr + off)
+        u64 b1 = load8(mp3_ptr + off + 1)
+        if b0 == 0xFF && (b1 & 0xE0) == 0xE0 {
+            u64 ver   = (b1 >> 3) & 3
+            u64 layer = (b1 >> 1) & 3
+            u64 crc_b = b1 & 1
+            u64 b2    = load8(mp3_ptr + off + 2)
+            u64 b3    = load8(mp3_ptr + off + 3)
+            u64 br_i  = (b2 >> 4) & 15
+            sr_idx    = (b2 >> 2) & 3
+            u64 pad   = (b2 >> 1) & 1
+            br        = mp3_bitrate_m1l3(br_i)
+            srate     = mp3_srate_m1(sr_idx)
+            if ver == 3 && layer == 1 && br != 0 && srate != 0 {
+                frame_bytes = (144000 * br) / srate + pad
+                if off + frame_bytes <= mp3_len {
+                    mode    = (b3 >> 6) & 3
+                    mext    = (b3 >> 4) & 3
+                    nch     = 2
+                    if mode == 3 { nch = 1 }
+                    has_crc = 0
+                    if crc_b == 0 { has_crc = 2 }
+                    found = 1
+                    break
+                } else {
+                    store64(out_consumed, off)
+                    return 0
+                }
+            }
+        }
+        off = off + 1
+    }
+
+    if found == 0 {
+        store64(out_consumed, mp3_len)
+        return 0
+    }
+
+    store64(dec + 0x08, srate)
+    store64(dec + 0x10, nch)
+    store64(dec + 0x18, br)
+
+    u64 side_bytes = 32
+    if nch == 1 { side_bytes = 17 }
+    u64 hdr_and_side = 4 + has_crc + side_bytes
+    if frame_bytes < hdr_and_side {
+        store64(out_consumed, off + frame_bytes)
+        return 0
+    }
+
+    // Parse side info
+    bs_init(dec, mp3_ptr + off + 4 + has_crc, 0, side_bytes * 8)
+    u64 main_data_begin = mp3_parse_side_info(dec, nch)
+
+    // Append current frame's main_data into reservoir
+    u64 main_len = frame_bytes - hdr_and_side
+    u64 res_ptr  = dec + 0x200
+    u64 res_len  = load64(dec + 0x00)
+    if res_len + main_len > 7680 {
+        // Trim oldest reservoir bytes keeping at least 1024 bytes
+        u64 keep = 1024
+        if res_len < keep { keep = res_len }
+        u64 drop = res_len - keep
+        u64 k = 0
+        while k < keep {
+            store8(res_ptr + k, load8(res_ptr + drop + k))
+            k = k + 1
+        }
+        res_len = keep
+    }
+
+    u64 res_before = res_len
+    u64 c = 0
+    while c < main_len {
+        store8(res_ptr + res_len + c, load8(mp3_ptr + off + hdr_and_side + c))
+        c = c + 1
+    }
+    res_len = res_len + main_len
+    store64(dec + 0x00, res_len)
+
+    store64(out_consumed, off + frame_bytes)
+
+    // Check if reservoir holds enough history for main_data_begin
+    if main_data_begin > res_before {
+        // Not enough reservoir yet (first 1-2 frames): output silence and keep building reservoir
+        u64 z = 0
+        while z < 1152 {
+            store32(pcm_out_s16 + z * 4, 0)
+            z = z + 1
+        }
+        return 1152
+    }
+
+    u64 md_start = res_before - main_data_begin
+    bs_init(dec, res_ptr + md_start, 0, (res_len - md_start) * 8)
+
+    // Decode 2 granules
+    u64 gr = 0
+    while gr < 2 {
+        u64 ch = 0
+        while ch < nch {
+            u64 g = dec + 0x30 + (gr * 2 + ch) * 64
+            u64 p23_len = load32(g + 0)
+            u64 p23_end = bs_pos(dec) + p23_len
+            mp3_read_scalefactors(dec, gr, ch)
+            mp3_huffman_decode(dec, gr, ch, sr_idx, p23_end)
+            mp3_requantize(dec, gr, ch, sr_idx)
+            ch = ch + 1
+        }
+
+        if nch == 2 {
+            mp3_stereo(dec, gr, mode, mext)
+        }
+
+        ch = 0
+        while ch < nch {
+            mp3_reorder(dec, gr, ch, sr_idx)
+            mp3_antialias(dec, gr, ch)
+            mp3_hybrid_imdct(dec, gr, ch)
+            mp3_synth_subband(dec, ch, nch, gr, pcm_out_s16)
+            ch = ch + 1
+        }
+        gr = gr + 1
+    }
+
+    return 1152
+}

@@ -1,0 +1,668 @@
+// src/player_core.kr -- Pure W^X Re-entrant KernRift Core for SpicyRift MP3 Player
+// Zero writable statics: all mutable state lives in caller-provided 256 KiB arena `st`.
+// Owns:
+//   - ApexSans ARF1 font blobs (16/24/32 px)
+//   - Infinite circular track queue + Fisher-Yates shuffle + reorder/remove
+//   - LRC [mm:ss.xx] & plain-text auto-timed lyrics parser
+//   - Smooth scroll interpolation (16.16 fixed-point) & Spicy-Lyrics palette crossfade
+
+import "font_data_16.kr"
+import "font_data_24.kr"
+import "font_data_32.kr"
+
+// ---------------------------------------------------------------------------
+// State Arena Layout (within caller-owned 256 KiB RW buffer `st`)
+//   0x0000: q_count        (u64)
+//   0x0008: q_cur          (u64)
+//   0x0010: q_shuffle      (u64)
+//   0x0018: lyr_count      (u64)
+//   0x0020: anim_scroll_fp (i64)
+//   0x0028: anim_active    (i64)
+//   0x0030: anim_inited    (u64)
+//   0x0080: pal_cur[9]     (9 * i64)
+//   0x0100: pal_tgt[9]     (9 * i64)
+//   0x0200: q_order[128]   (128 * u64)
+//   0x0600: q_dur_ms[128]  (128 * u64)
+//   0x0A00: lyr_time[256]  (256 * u64)
+//   0x1200: lyr_flags[256] (256 * u64)
+//   0x1A00: q_titles       (128 * 256 bytes)
+//   0x9A00: q_paths        (128 * 256 bytes)
+//   0x11A00: q_lrc_paths   (128 * 256 bytes)
+//   0x19A00: lyr_text          (256 * 192 bytes)
+//   0x28000: lyr_word_start_ms (256 * 32 * u64)
+//   0x38000: lyr_word_end_ms   (256 * 32 * u64)
+//   0x48000: lyr_word_count    (256 * u64)
+// ---------------------------------------------------------------------------
+
+fn kr_strcpy_cap(u64 dst, u64 src, u64 cap) {
+    if src == 0 || cap == 0 {
+        if cap > 0 { store8(dst, 0) }
+        return
+    }
+    u64 i = 0
+    while i + 1 < cap {
+        u64 ch = load8(src + i)
+        store8(dst + i, ch)
+        if ch == 0 { return }
+        i = i + 1
+    }
+    store8(dst + cap - 1, 0)
+}
+
+fn kr_fnv1a_str(u64 s) -> u64 {
+    u64 h = 0xCBF29CE484222325
+    if s == 0 { return h }
+    u64 i = 0
+    while i < 256 {
+        u64 c = load8(s + i)
+        if c == 0 { break }
+        h = (h ^ c) * 0x100000001B3
+        i = i + 1
+    }
+    return h
+}
+
+fn kr_set_palette_theme(u64 st, u64 theme) {
+    u64 t = theme % 8
+    u64 r0 = 88;  u64 g0 = 28;  u64 b0 = 155
+    u64 r1 = 185; u64 g1 = 38;  u64 b1 = 128
+    u64 r2 = 22;  u64 g2 = 68;  u64 b2 = 165
+
+    if t == 1 {
+        r0 = 165; g0 = 24;  b0 = 48
+        r1 = 92;  g1 = 16;  b1 = 88
+        r2 = 210; g2 = 72;  b2 = 38
+    } else if t == 2 {
+        r0 = 14;  g0 = 116; b0 = 168
+        r1 = 108; g1 = 36;  b1 = 182
+        r2 = 20;  g2 = 175; b2 = 165
+    } else if t == 3 {
+        r0 = 185; g0 = 92;  b0 = 22
+        r1 = 132; g1 = 34;  b1 = 54
+        r2 = 58;  g2 = 42;  b2 = 112
+    } else if t == 4 {
+        r0 = 16;  g0 = 138; b0 = 96
+        r1 = 18;  g1 = 76;  b1 = 138
+        r2 = 82;  g2 = 168; b2 = 64
+    } else if t == 5 {
+        r0 = 48;  g0 = 56;  b0 = 195
+        r1 = 148; g1 = 42;  b1 = 172
+        r2 = 28;  g2 = 122; b2 = 198
+    } else if t == 6 {
+        r0 = 178; g0 = 36;  b0 = 96
+        r1 = 68;  g1 = 22;  b1 = 122
+        r2 = 212; g2 = 86;  b2 = 126
+    } else if t == 7 {
+        r0 = 24;  g0 = 72;  b0 = 168
+        r1 = 46;  g1 = 148; b1 = 185
+        r2 = 98;  g2 = 42;  b2 = 142
+    }
+
+    store64(st + 0x100 + 0,  r0 * 256)
+    store64(st + 0x100 + 8,  g0 * 256)
+    store64(st + 0x100 + 16, b0 * 256)
+    store64(st + 0x100 + 24, r1 * 256)
+    store64(st + 0x100 + 32, g1 * 256)
+    store64(st + 0x100 + 40, b1 * 256)
+    store64(st + 0x100 + 48, r2 * 256)
+    store64(st + 0x100 + 56, g2 * 256)
+    store64(st + 0x100 + 64, b2 * 256)
+
+    if load64(st + 0x30) == 0 {
+        u64 i = 0
+        while i < 9 {
+            store64(st + 0x80 + i * 8, load64(st + 0x100 + i * 8))
+            i = i + 1
+        }
+        store64(st + 0x30, 1)
+    }
+}
+
+fn kr_update_palette_for_current(u64 st) {
+    u64 cnt = load64(st + 0x00)
+    if cnt == 0 {
+        kr_set_palette_theme(st, 0)
+        return
+    }
+    u64 cur = load64(st + 0x08)
+    u64 tid = load64(st + 0x200 + cur * 8)
+    u64 title_ptr = st + 0x1A00 + tid * 256
+    u64 h = kr_fnv1a_str(title_ptr)
+    kr_set_palette_theme(st, h + tid)
+}
+
+// ---------------------------------------------------------------------------
+// Exported Font Accessors (ApexSans ARF1)
+// ---------------------------------------------------------------------------
+@export
+fn kr_font_blob(u64 px) -> u64 {
+    if px <= 16 { return fd16_blob() }
+    if px <= 24 { return fd24_blob() }
+    return fd32_blob()
+}
+
+@export
+fn kr_font_len(u64 px) -> u64 {
+    if px <= 16 { return FD16_LEN }
+    if px <= 24 { return FD24_LEN }
+    return FD32_LEN
+}
+
+// ---------------------------------------------------------------------------
+// Exported Infinite Circular Queue API
+// ---------------------------------------------------------------------------
+@export
+fn kr_queue_clear(u64 st) {
+    store64(st + 0x00, 0)
+    store64(st + 0x08, 0)
+    store64(st + 0x10, 0)
+    store64(st + 0x18, 0)
+    store64(st + 0x20, 0)
+    store64(st + 0x28, 0)
+    store64(st + 0x30, 0)
+    kr_set_palette_theme(st, 0)
+}
+
+@export
+fn kr_queue_add(u64 st, u64 title_ptr, u64 path_ptr, u64 lrc_ptr, u64 dur_ms) -> u64 {
+    u64 cnt = load64(st + 0x00)
+    if cnt >= 128 { return 0 }
+    u64 id = cnt
+    kr_strcpy_cap(st + 0x1A00 + id * 256, title_ptr, 256)
+    kr_strcpy_cap(st + 0x9A00 + id * 256, path_ptr, 256)
+    kr_strcpy_cap(st + 0x11A00 + id * 256, lrc_ptr, 256)
+    store64(st + 0x600 + id * 8, dur_ms)
+    store64(st + 0x200 + id * 8, id)
+    cnt = cnt + 1
+    store64(st + 0x00, cnt)
+    if cnt == 1 {
+        store64(st + 0x08, 0)
+        kr_update_palette_for_current(st)
+    }
+    return 1
+}
+
+@export
+fn kr_queue_count(u64 st) -> u64 { return load64(st + 0x00) }
+@export
+fn kr_queue_cur_slot(u64 st) -> u64 { return load64(st + 0x08) }
+@export
+fn kr_queue_is_shuffle(u64 st) -> u64 { return load64(st + 0x10) }
+
+@export
+fn kr_queue_slot_track(u64 st, u64 slot) -> u64 {
+    if slot >= load64(st + 0x00) { return 0 }
+    return load64(st + 0x200 + slot * 8)
+}
+
+@export
+fn kr_queue_title(u64 st, u64 tid) -> u64 {
+    if tid >= load64(st + 0x00) { return 0 }
+    return st + 0x1A00 + tid * 256
+}
+
+@export
+fn kr_queue_path(u64 st, u64 tid) -> u64 {
+    if tid >= load64(st + 0x00) { return 0 }
+    return st + 0x9A00 + tid * 256
+}
+
+@export
+fn kr_queue_lrc_path(u64 st, u64 tid) -> u64 {
+    if tid >= load64(st + 0x00) { return 0 }
+    return st + 0x11A00 + tid * 256
+}
+
+@export
+fn kr_queue_set_dur(u64 st, u64 tid, u64 dur_ms) {
+    if tid < load64(st + 0x00) { store64(st + 0x600 + tid * 8, dur_ms) }
+}
+
+@export
+fn kr_queue_get_dur(u64 st, u64 tid) -> u64 {
+    if tid >= load64(st + 0x00) { return 0 }
+    return load64(st + 0x600 + tid * 8)
+}
+
+@export
+fn kr_queue_next(u64 st) -> u64 {
+    u64 cnt = load64(st + 0x00)
+    if cnt == 0 { return 0 }
+    u64 cur = (load64(st + 0x08) + 1) % cnt
+    store64(st + 0x08, cur)
+    store64(st + 0x20, 0)
+    store64(st + 0x28, 0)
+    kr_update_palette_for_current(st)
+    return load64(st + 0x200 + cur * 8)
+}
+
+@export
+fn kr_queue_prev(u64 st) -> u64 {
+    u64 cnt = load64(st + 0x00)
+    if cnt == 0 { return 0 }
+    u64 cur = load64(st + 0x08)
+    if cur == 0 { cur = cnt - 1 } else { cur = cur - 1 }
+    store64(st + 0x08, cur)
+    store64(st + 0x20, 0)
+    store64(st + 0x28, 0)
+    kr_update_palette_for_current(st)
+    return load64(st + 0x200 + cur * 8)
+}
+
+@export
+fn kr_queue_jump(u64 st, u64 slot) -> u64 {
+    u64 cnt = load64(st + 0x00)
+    if cnt == 0 || slot >= cnt { return 0 }
+    store64(st + 0x08, slot)
+    store64(st + 0x20, 0)
+    store64(st + 0x28, 0)
+    kr_update_palette_for_current(st)
+    return load64(st + 0x200 + slot * 8)
+}
+
+@export
+fn kr_queue_move(u64 st, u64 slot, u64 dir) -> u64 {
+    u64 cnt = load64(st + 0x00)
+    if cnt < 2 || slot >= cnt { return 0 }
+    u64 other = slot
+    if dir == 0 {
+        if slot == 0 { return 0 }
+        other = slot - 1
+    } else {
+        if slot + 1 >= cnt { return 0 }
+        other = slot + 1
+    }
+    u64 a = load64(st + 0x200 + slot * 8)
+    u64 b = load64(st + 0x200 + other * 8)
+    store64(st + 0x200 + slot * 8, b)
+    store64(st + 0x200 + other * 8, a)
+    u64 cur = load64(st + 0x08)
+    if cur == slot { store64(st + 0x08, other) }
+    else if cur == other { store64(st + 0x08, slot) }
+    return 1
+}
+
+@export
+fn kr_queue_remove(u64 st, u64 slot) -> u64 {
+    u64 cnt = load64(st + 0x00)
+    if cnt <= 1 || slot >= cnt { return 0 }
+    u64 i = slot
+    while i + 1 < cnt {
+        store64(st + 0x200 + i * 8, load64(st + 0x200 + (i + 1) * 8))
+        i = i + 1
+    }
+    cnt = cnt - 1
+    store64(st + 0x00, cnt)
+    u64 cur = load64(st + 0x08)
+    if cur >= cnt { store64(st + 0x08, 0) }
+    else if slot < cur { store64(st + 0x08, cur - 1) }
+    kr_update_palette_for_current(st)
+    return 1
+}
+
+@export
+fn kr_queue_toggle_shuffle(u64 st, u64 seed) -> u64 {
+    u64 cnt = load64(st + 0x00)
+    if cnt < 2 {
+        store64(st + 0x10, 0)
+        return 0
+    }
+    u64 cur = load64(st + 0x08)
+    u64 cur_tid = load64(st + 0x200 + cur * 8)
+    u64 shuf = load64(st + 0x10)
+    if shuf == 0 {
+        store64(st + 0x10, 1)
+        u64 tmp = load64(st + 0x200)
+        store64(st + 0x200, cur_tid)
+        store64(st + 0x200 + cur * 8, tmp)
+        store64(st + 0x08, 0)
+
+        u64 rng = seed ^ 0x9E3779B97F4A7C15
+        u64 i = cnt - 1
+        while i > 1 {
+            rng = rng * 6364136223846793005 + 1442695040888963407
+            u64 j = 1 + ((rng >> 33) % i)
+            u64 ti = load64(st + 0x200 + i * 8)
+            u64 tj = load64(st + 0x200 + j * 8)
+            store64(st + 0x200 + i * 8, tj)
+            store64(st + 0x200 + j * 8, ti)
+            i = i - 1
+        }
+        return 1
+    } else {
+        store64(st + 0x10, 0)
+        u64 i = 1
+        while i < cnt {
+            u64 key = load64(st + 0x200 + i * 8)
+            u64 j = i
+            while j > 0 && load64(st + 0x200 + (j - 1) * 8) > key {
+                store64(st + 0x200 + j * 8, load64(st + 0x200 + (j - 1) * 8))
+                j = j - 1
+            }
+            store64(st + 0x200 + j * 8, key)
+            i = i + 1
+        }
+        u64 k = 0
+        while k < cnt {
+            if load64(st + 0x200 + k * 8) == cur_tid {
+                store64(st + 0x08, k)
+                break
+            }
+            k = k + 1
+        }
+        return 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synced Lyrics Parser (.lrc + plain .txt auto-timed)
+// ---------------------------------------------------------------------------
+fn kr_is_digit(u64 c) -> u64 {
+    if c >= 48 && c <= 57 { return 1 }
+    return 0
+}
+
+@export
+fn kr_lyrics_clear(u64 st) {
+    store64(st + 0x18, 0)
+    store64(st + 0x20, 0)
+    store64(st + 0x28, 0)
+}
+
+fn kr_parse_ts_tag(u64 buf, u64 p, u64 end, u64 close_ch) -> i64 {
+    // Parses mm:ss.xx or mm:ss starting at p (right after '[' or '<')
+    if p + 5 > end { return 0 - 1 }
+    if kr_is_digit(load8(buf + p)) == 0 || kr_is_digit(load8(buf + p + 1)) == 0 ||
+       load8(buf + p + 2) != 58 ||
+       kr_is_digit(load8(buf + p + 3)) == 0 || kr_is_digit(load8(buf + p + 4)) == 0 {
+        return 0 - 1
+    }
+    u64 mins = (load8(buf + p) - 48) * 10 + (load8(buf + p + 1) - 48)
+    u64 secs = (load8(buf + p + 3) - 48) * 10 + (load8(buf + p + 4) - 48)
+    u64 ms = 0
+    u64 q = p + 5
+    if q < end && (load8(buf + q) == 46 || load8(buf + q) == 58) {
+        q = q + 1
+        u64 d1 = 0; u64 d2 = 0; u64 d3 = 0
+        if q < end && kr_is_digit(load8(buf + q)) != 0 { d1 = load8(buf + q) - 48; q = q + 1 }
+        if q < end && kr_is_digit(load8(buf + q)) != 0 { d2 = load8(buf + q) - 48; q = q + 1 }
+        if q < end && kr_is_digit(load8(buf + q)) != 0 { d3 = load8(buf + q) - 48; q = q + 1 }
+        ms = d1 * 100 + d2 * 10 + d3
+    }
+    if q >= end || load8(buf + q) != close_ch { return 0 - 1 }
+    return (mins * 60 + secs) * 1000 + ms
+}
+
+fn kr_lyrics_push(u64 st, u64 t_ms, u64 flag, u64 text_ptr, u64 text_len) {
+    u64 idx = load64(st + 0x18)
+    if idx >= 256 { return }
+    store64(st + 0xA00 + idx * 8, t_ms)
+    store64(st + 0x1200 + idx * 8, flag)
+    u64 dst = st + 0x19A00 + idx * 192
+    u64 wbase_s = st + 0x28000 + idx * 256
+    u64 wbase_e = st + 0x38000 + idx * 256
+    u64 out_n = 0
+    u64 wcnt = 0
+    u64 i = 0
+    while i < text_len {
+        u64 ch = load8(text_ptr + i)
+        if ch == 60 {
+            // Enhanced LRC word tag <mm:ss.xx>
+            i64 wts = kr_parse_ts_tag(text_ptr, i + 1, text_len, 62)
+            if wts >= 0 {
+                // Advance i past '>'
+                while i < text_len && load8(text_ptr + i) != 62 { i = i + 1 }
+                if i < text_len { i = i + 1 }
+                // Close previous word's end time
+                if wcnt > 0 && wcnt <= 32 {
+                    store64(wbase_e + (wcnt - 1) * 8, wts)
+                }
+                // If more text follows, this starts the next word
+                if i < text_len && wcnt < 32 {
+                    store64(wbase_s + wcnt * 8, wts)
+                    store64(wbase_e + wcnt * 8, wts + 350)
+                    wcnt = wcnt + 1
+                }
+                continue
+            }
+        }
+        if out_n < 191 {
+            store8(dst + out_n, ch)
+            out_n = out_n + 1
+        }
+        i = i + 1
+    }
+    store8(dst + out_n, 0)
+    store64(st + 0x48000 + idx * 8, wcnt)
+    store64(st + 0x18, idx + 1)
+}
+
+@export
+fn kr_lyrics_parse(u64 st, u64 buf, u64 len, u64 dur_ms) -> u64 {
+    kr_lyrics_clear(st)
+    if buf == 0 || len == 0 { return 0 }
+
+    u64 has_timestamps = 0
+    u64 pos = 0
+    while pos < len && load64(st + 0x18) < 256 {
+        u64 line_start = pos
+        while pos < len && load8(buf + pos) != 10 { pos = pos + 1 }
+        u64 line_end = pos
+        if pos < len && load8(buf + pos) == 10 { pos = pos + 1 }
+
+        while line_end > line_start {
+            u64 ch = load8(buf + line_end - 1)
+            if ch == 13 || ch == 32 || ch == 9 { line_end = line_end - 1 }
+            else { break }
+        }
+        while line_start < line_end {
+            u64 ch = load8(buf + line_start)
+            if ch == 32 || ch == 9 { line_start = line_start + 1 }
+            else { break }
+        }
+        if line_start >= line_end { continue }
+
+        u64 llen = line_end - line_start
+        if llen >= 7 && load8(buf + line_start) == 91 &&
+           kr_is_digit(load8(buf + line_start + 1)) != 0 &&
+           kr_is_digit(load8(buf + line_start + 2)) != 0 &&
+           load8(buf + line_start + 3) == 58 &&
+           kr_is_digit(load8(buf + line_start + 4)) != 0 &&
+           kr_is_digit(load8(buf + line_start + 5)) != 0 {
+            u64 mins = (load8(buf + line_start + 1) - 48) * 10 + (load8(buf + line_start + 2) - 48)
+            u64 secs = (load8(buf + line_start + 4) - 48) * 10 + (load8(buf + line_start + 5) - 48)
+            u64 ms = 0
+            u64 p = line_start + 6
+            if p < line_end && (load8(buf + p) == 46 || load8(buf + p) == 58) {
+                p = p + 1
+                u64 d1 = 0; u64 d2 = 0; u64 d3 = 0
+                if p < line_end && kr_is_digit(load8(buf + p)) != 0 { d1 = load8(buf + p) - 48; p = p + 1 }
+                if p < line_end && kr_is_digit(load8(buf + p)) != 0 { d2 = load8(buf + p) - 48; p = p + 1 }
+                if p < line_end && kr_is_digit(load8(buf + p)) != 0 { d3 = load8(buf + p) - 48; p = p + 1 }
+                ms = d1 * 100 + d2 * 10 + d3
+            }
+            while p < line_end && load8(buf + p) != 93 { p = p + 1 }
+            if p < line_end && load8(buf + p) == 93 { p = p + 1 }
+            while p < line_end && load8(buf + p) == 32 { p = p + 1 }
+            if p < line_end {
+                u64 total_ms = (mins * 60 + secs) * 1000 + ms
+                kr_lyrics_push(st, total_ms, 0, buf + p, line_end - p)
+                has_timestamps = 1
+            }
+        } else {
+            u64 first = load8(buf + line_start)
+            u64 last = load8(buf + line_end - 1)
+            // Skip all [Verse 1]/[Chorus]/[ti:...] headers and (stage direction) lines -> raw lyrics only
+            if (first == 91 && last == 93) || (first == 40 && last == 41) {
+                continue
+            }
+            kr_lyrics_push(st, 0, 0, buf + line_start, llen)
+        }
+    }
+
+    u64 lcnt = load64(st + 0x18)
+    if has_timestamps == 0 && lcnt > 0 {
+        // Weight each line's duration by character length (min 12 chars) for far more natural phrasing
+        u64 total_w = 0
+        u64 i = 0
+        while i < lcnt {
+            u64 tp = st + 0x19A00 + i * 192
+            u64 wl = 0
+            while wl < 191 && load8(tp + wl) != 0 { wl = wl + 1 }
+            if wl < 14 { wl = 14 }
+            total_w = total_w + wl
+            i = i + 1
+        }
+        u64 effective_dur = dur_ms
+        if effective_dur < 10000 { effective_dur = 140000 }
+        u64 start_ms = (effective_dur * 9) / 100
+        u64 span_ms = (effective_dur * 82) / 100
+        u64 acc = 0
+        i = 0
+        while i < lcnt {
+            store64(st + 0xA00 + i * 8, start_ms + (span_ms * acc) / total_w)
+            u64 tp = st + 0x19A00 + i * 192
+            u64 wl = 0
+            while wl < 191 && load8(tp + wl) != 0 { wl = wl + 1 }
+            if wl < 14 { wl = 14 }
+            acc = acc + wl
+            i = i + 1
+        }
+    }
+
+    return lcnt
+}
+
+@export
+fn kr_lyrics_count(u64 st) -> u64 { return load64(st + 0x18) }
+
+@export
+fn kr_lyrics_text(u64 st, u64 idx) -> u64 {
+    if idx >= load64(st + 0x18) { return 0 }
+    return st + 0x19A00 + idx * 192
+}
+
+@export
+fn kr_lyrics_time_ms(u64 st, u64 idx) -> u64 {
+    if idx >= load64(st + 0x18) { return 0 }
+    return load64(st + 0xA00 + idx * 8)
+}
+
+@export
+fn kr_lyrics_set_time_ms(u64 st, u64 idx, u64 t_ms) {
+    if idx < load64(st + 0x18) {
+        store64(st + 0xA00 + idx * 8, t_ms)
+    }
+}
+
+@export
+fn kr_lyrics_flag(u64 st, u64 idx) -> u64 {
+    if idx >= load64(st + 0x18) { return 0 }
+    return load64(st + 0x1200 + idx * 8)
+}
+
+@export
+fn kr_lyrics_word_count(u64 st, u64 idx) -> u64 {
+    if idx >= load64(st + 0x18) { return 0 }
+    return load64(st + 0x48000 + idx * 8)
+}
+
+// Returns 0..65536 (16.16 fixed-point) exact progress for word `widx` in line `idx`
+@export
+fn kr_lyrics_word_progress_fp(u64 st, u64 idx, u64 widx, u64 pos_ms) -> u64 {
+    if idx >= load64(st + 0x18) { return 0 }
+    u64 wcnt = load64(st + 0x48000 + idx * 8)
+    if widx >= wcnt { return 65536 }
+    u64 t0 = load64(st + 0x28000 + idx * 256 + widx * 8)
+    u64 t1 = load64(st + 0x38000 + idx * 256 + widx * 8)
+    if t1 <= t0 + 80 { t1 = t0 + 220 }
+    if pos_ms <= t0 { return 0 }
+    if pos_ms >= t1 { return 65536 }
+    return ((pos_ms - t0) * 65536) / (t1 - t0)
+}
+
+// Returns 0..65536 (16.16 fixed-point) progress through lyric line `idx` at `pos_ms`
+@export
+fn kr_lyrics_line_progress_fp(u64 st, u64 idx, u64 pos_ms, u64 dur_ms) -> u64 {
+    u64 lcnt = load64(st + 0x18)
+    if idx >= lcnt { return 0 }
+    u64 t0 = load64(st + 0xA00 + idx * 8)
+    u64 t1 = dur_ms
+    if idx + 1 < lcnt {
+        t1 = load64(st + 0xA00 + (idx + 1) * 8)
+    }
+    if t1 <= t0 { t1 = t0 + 3000 }
+    // Complete vocal sweep across 86% of line window so last word finishes before the pause
+    u64 span = ((t1 - t0) * 86) / 100
+    if span < 400 { span = t1 - t0 }
+    if pos_ms <= t0 { return 0 }
+    if pos_ms >= t0 + span { return 65536 }
+    return ((pos_ms - t0) * 65536) / span
+}
+
+fn kr_lyrics_active_at(u64 st, u64 pos_ms) -> i64 {
+    u64 lcnt = load64(st + 0x18)
+    if lcnt == 0 { return 0 - 1 }
+    i64 best = 0
+    u64 i = 0
+    while i < lcnt {
+        if load64(st + 0xA00 + i * 8) <= pos_ms {
+            best = i
+        } else {
+            break
+        }
+        i = i + 1
+    }
+    return best
+}
+
+// ---------------------------------------------------------------------------
+// Animation Tick (Scroll Physics + Ambient Palette Crossfade)
+// ---------------------------------------------------------------------------
+@export
+fn kr_anim_tick(u64 st, u64 dt_ms, u64 pos_ms) {
+    u64 dt = dt_ms
+    if dt > 100 { dt = 100 }
+    if dt == 0 { dt = 16 }
+
+    i64 active = kr_lyrics_active_at(st, pos_ms)
+    store64(st + 0x28, active)
+    i64 target_fp = 0
+    if active >= 0 { target_fp = active * 65536 }
+
+    i64 cur_fp = load64(st + 0x20)
+    i64 diff = target_fp - cur_fp
+    i64 step = (diff * dt) / 145
+    if step == 0 && diff != 0 {
+        if diff > 0 { step = 1 } else { step = 0 - 1 }
+    }
+    store64(st + 0x20, cur_fp + step)
+
+    u64 c = 0
+    while c < 9 {
+        i64 pc = load64(st + 0x80 + c * 8)
+        i64 pt = load64(st + 0x100 + c * 8)
+        i64 d = pt - pc
+        i64 s = (d * dt) / 600
+        if s == 0 && d != 0 {
+            if d > 0 { s = 1 } else { s = 0 - 1 }
+        }
+        store64(st + 0x80 + c * 8, pc + s)
+        c = c + 1
+    }
+}
+
+@export
+fn kr_anim_scroll_fp(u64 st) -> i64 { return load64(st + 0x20) }
+@export
+fn kr_anim_active_line(u64 st) -> i64 { return load64(st + 0x28) }
+
+@export
+fn kr_palette_rgb(u64 st, u64 which) -> u64 {
+    if which > 2 { return 0 }
+    u64 base = which * 3
+    u64 r = (load64(st + 0x80 + base * 8) / 256) & 255
+    u64 g = (load64(st + 0x80 + (base + 1) * 8) / 256) & 255
+    u64 b = (load64(st + 0x80 + (base + 2) * 8) / 256) & 255
+    return (r << 16) | (g << 8) | b
+}
