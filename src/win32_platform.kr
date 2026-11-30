@@ -48,6 +48,12 @@ static u64 p_GetClientRect     = 0
 static u64 p_ValidateRect      = 0
 static u64 p_RegisterWindowMessageA = 0
 static u64 p_CreateIconIndirect = 0
+static u64 p_GetWindowLongPtrA = 0
+static u64 p_SetWindowLongPtrA = 0
+static u64 p_GetWindowRect     = 0
+static u64 p_SetWindowPos      = 0
+static u64 p_MonitorFromWindow = 0
+static u64 p_GetMonitorInfoA   = 0
 
 // gdi32.dll
 static u64 p_StretchDIBits     = 0
@@ -219,6 +225,12 @@ fn win_init_apis() -> i64 {
     p_ValidateRect      = GetProcAddress(m_u32, "ValidateRect")
     p_RegisterWindowMessageA = GetProcAddress(m_u32, "RegisterWindowMessageA")
     p_CreateIconIndirect = GetProcAddress(m_u32, "CreateIconIndirect")
+    p_GetWindowLongPtrA  = GetProcAddress(m_u32, "GetWindowLongPtrA")
+    p_SetWindowLongPtrA  = GetProcAddress(m_u32, "SetWindowLongPtrA")
+    p_GetWindowRect      = GetProcAddress(m_u32, "GetWindowRect")
+    p_SetWindowPos       = GetProcAddress(m_u32, "SetWindowPos")
+    p_MonitorFromWindow  = GetProcAddress(m_u32, "MonitorFromWindow")
+    p_GetMonitorInfoA    = GetProcAddress(m_u32, "GetMonitorInfoA")
 
     p_StretchDIBits     = GetProcAddress(m_g32, "StretchDIBits")
     p_CreateBitmap      = GetProcAddress(m_g32, "CreateBitmap")
@@ -298,6 +310,7 @@ fn win_vk_to_keysym(u64 vk) -> u64 {
     if vk == 0xB1 { return 0x1008FF16 }  // VK_MEDIA_PREV_TRACK
     if vk == 0xDB { return 91 }          // '['
     if vk == 0xDD { return 93 }          // ']'
+    if vk == 0x7A { return 0xFFC8 }      // VK_F11 -> X11 XK_F11
     if vk >= 65 && vk <= 90 { return vk } // 'A'..'Z'
     return 0
 }
@@ -521,6 +534,20 @@ fn kr_win_wndproc(u64 hwnd, u64 msg, u64 wp, u64 lp) -> u64 {
         win_push_ev(xw, 2, 1, mx, my)
         return 0
     }
+    // WM_LBUTTONUP = 0x0202
+    if msg == 0x0202 {
+        win_push_ev(xw, 5, 1, 0, 0)
+        return 0
+    }
+    // WM_MOUSEMOVE = 0x0200 (only while MK_LBUTTON = 1 is held)
+    if msg == 0x0200 && (wp & 1) != 0 {
+        i64 mx = lp & 0xFFFF
+        i64 my = (lp >> 16) & 0xFFFF
+        if (mx & 0x8000) != 0 { mx = mx | 0xFFFFFFFFFFFF0000 }
+        if (my & 0x8000) != 0 { my = my | 0xFFFFFFFFFFFF0000 }
+        win_push_ev(xw, 6, 1, mx, my)
+        return 0
+    }
     return w64_c4(p_DefWindowProcA, hwnd, msg, wp, lp)
 }
 
@@ -679,6 +706,42 @@ fn win_x11_present(u64 xw, u64 fb, u64 w, u64 h) -> i64 {
     sa[13] = 0
     w64_call(p_StretchDIBits, sa, 13)
     return 0
+}
+
+fn win_toggle_fullscreen(u64 xw) {
+    u64 hwnd = load64(xw + 0x00)
+    if hwnd == 0 || p_GetWindowLongPtrA == 0 || p_SetWindowLongPtrA == 0 || p_SetWindowPos == 0 { return }
+    u64 is_fs = load64(xw + 0x70)
+    if is_fs == 0 {
+        // Save current window rect at xw + 0x80 (16 bytes)
+        w64_c2(p_GetWindowRect, hwnd, xw + 0x80)
+        u64 style = w64_c2(p_GetWindowLongPtrA, hwnd, 0 - 16) // GWL_STYLE = -16
+        w64_c3(p_SetWindowLongPtrA, hwnd, 0 - 16, style & (0 - 0x00CF0001))
+        u64 hmon = w64_c2(p_MonitorFromWindow, hwnd, 2) // MONITOR_DEFAULTTONEAREST
+        u64[6] mi
+        mi[0] = 0; mi[1] = 0; mi[2] = 0; mi[3] = 0; mi[4] = 0; mi[5] = 0
+        store32(mi + 0, 40) // cbSize = sizeof(MONITORINFO)
+        if w64_c2(p_GetMonitorInfoA, hmon, mi) != 0 {
+            i64 l = load32(mi + 4);  if (l & 0x80000000) != 0 { l = l | 0xFFFFFFFF00000000 }
+            i64 t = load32(mi + 8);  if (t & 0x80000000) != 0 { t = t | 0xFFFFFFFF00000000 }
+            i64 r = load32(mi + 12); if (r & 0x80000000) != 0 { r = r | 0xFFFFFFFF00000000 }
+            i64 b = load32(mi + 16); if (b & 0x80000000) != 0 { b = b | 0xFFFFFFFF00000000 }
+            u64[8] sp
+            sp[0] = hwnd; sp[1] = 0; sp[2] = l; sp[3] = t; sp[4] = r - l; sp[5] = b - t; sp[6] = 0x0060; sp[7] = 0
+            w64_call(p_SetWindowPos, sp, 7)
+        }
+        store64(xw + 0x70, 1)
+    } else {
+        w64_c3(p_SetWindowLongPtrA, hwnd, 0 - 16, 0x10CF0000) // WS_OVERLAPPEDWINDOW | WS_VISIBLE
+        i64 l = load32(xw + 0x80); if (l & 0x80000000) != 0 { l = l | 0xFFFFFFFF00000000 }
+        i64 t = load32(xw + 0x84); if (t & 0x80000000) != 0 { t = t | 0xFFFFFFFF00000000 }
+        i64 r = load32(xw + 0x88); if (r & 0x80000000) != 0 { r = r | 0xFFFFFFFF00000000 }
+        i64 b = load32(xw + 0x8C); if (b & 0x80000000) != 0 { b = b | 0xFFFFFFFF00000000 }
+        u64[8] sp
+        sp[0] = hwnd; sp[1] = 0; sp[2] = l; sp[3] = t; sp[4] = r - l; sp[5] = b - t; sp[6] = 0x0060; sp[7] = 0
+        w64_call(p_SetWindowPos, sp, 7)
+        store64(xw + 0x70, 0)
+    }
 }
 
 fn win_x11_close(u64 xw) {

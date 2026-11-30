@@ -1,0 +1,25 @@
+# Changelog
+
+All notable changes to **SpicyRift** are documented in this file.
+
+## [0.1.1] - 2026-11-30
+
+### Added
+- **Fullscreen toggle (`F` / `F11` / bottom-right button):** Native borderless fullscreen on Windows (`SetWindowLongPtrA` + `MonitorFromWindow` + `SetWindowPos`) and EWMH `_NET_WM_STATE_FULLSCREEN` toggle on Linux X11/Wayland.
+- **Click-and-drag sliders:** Added `ButtonRelease` and `MotionNotify` / `WM_MOUSEMOVE` drag handling on both Linux X11 and Windows Win32 for smooth click-hold scrubbing on the progress bar and live dragging on the volume slider.
+- **Volume percentage readout:** Displayed directly to the right of the volume slider.
+- **Total / Remaining time toggle:** Clicking the `M:SS / M:SS` time readout switches between total duration and remaining time (`M:SS / -M:SS`).
+- **Geometric vector UI controls:** Replaced ASCII transport/queue glyphs with anti-aliased geometric icons — circular frosted Play/Pause pill (`▶` / `❚❚`), matching Prev/Next (`|◀` / `▶|`), glowing playhead dot, rounded Queue pill (`≡`), rounded Queue drawer cards, and geometric reorder arrows (`▲` / `▼`).
+
+### Changed
+- Cleaned up the bottom control bar by removing the duplicate bottom-right `QUEUE` label and moving the **Shuffle** toggle into the Queue drawer header (`SHUF` / `SHUF ON` pill).
+- Clipped track title and time readout before the centered transport cluster so long titles never overlap buttons on narrow windows.
+
+## [0.1.0] - 2026-11-30
+
+### Added
+- Initial public release of **SpicyRift**: 100% pure-KernRift cross-platform MP3 & word-synced karaoke lyrics player (zero C, zero `libc`, zero MSVC/MinGW, zero Python).
+- Native builds for Linux x86_64 static ELF (`spicy_player`), Windows x86_64 PE32+ (`spicy_player.exe`), and universal Linux + Windows fat binary (`spicy_player.krbo`).
+- Fixed-point Q1.28 MPEG-1 Layer III decoder (`src/mp3_decoder.kr`), ARGB software renderer (`src/fb_renderer.kr`), embedded ApexSans `ARF1` fonts, and embedded `32×32` app icon.
+- Built-in pure-KernRift Whisper `tiny.en` AVX2 FMA forced aligner (`src/whisper_sync.kr`) for automatic `.txt` → Enhanced `.lrc` background syncing.
+- Native OS integrations: Linux X11 + PulseAudio + D-Bus MPRIS2; Windows Win32 live resize + `winmm` `waveOut` + COM `ITaskbarList3` taskbar hover buttons.

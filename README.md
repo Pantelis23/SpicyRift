@@ -77,9 +77,11 @@ Place HuggingFace `openai/whisper-tiny.en` (`model.safetensors` + `vocab.json`) 
 |---|---|
 | `Space` / Click `\|\|` / Media PlayPause / Taskbar Play-Pause | Play / Pause |
 | `N` / `P` / Click `>>` `<<` / Media Next-Prev / Taskbar Next-Prev | Next / Previous track (circular loop) |
-| `Left` / `Right` / Click progress bar | Seek `-5s` / `+5s` / jump to position |
-| `Up` / `Down` | Volume `+5%` / `-5%` |
-| `S` / Click `SHUF` | Toggle Fisher-Yates shuffle |
+| `Left` / `Right` / Click or drag progress bar | Seek `-5s` / `+5s` / live scrub |
+| `Up` / `Down` / Click or drag volume bar | Volume `+5%` / `-5%` / live drag |
+| Click time readout (`M:SS / M:SS`) | Toggle Total vs Remaining (`-M:SS`) time |
+| `F` / `F11` / Click bottom-right fullscreen icon | Toggle fullscreen |
+| `S` / Click `SHUF` in Queue drawer | Toggle Fisher-Yates shuffle |
 | `Q` / `Tab` / Click `QUEUE` pill | Toggle retractable Queue drawer |
 | Click queue track | Jump immediately to track |
 | Click `^` / `v` or `[` / `]` | Reorder tracks in the circular queue |

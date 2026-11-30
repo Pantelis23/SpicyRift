@@ -818,6 +818,7 @@ fn main() {
         if (flags & 32) != 0 { rt_seek_to_ms(rt, load64(ui + 0xE0)) }
         if (flags & 64) != 0 { store64(rt + 0xB0, load64(ui + 0xE8)) }
         if (flags & 128) != 0 { rt_save_current_lrc(rt) }
+        if (flags & 256) != 0 { win_toggle_fullscreen(xw) }
 
         store64(ui + 0x58, load64(rt + 0x08))
         store64(ui + 0x60, load64(rt + 0xB0))

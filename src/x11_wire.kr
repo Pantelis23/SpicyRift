@@ -318,8 +318,8 @@ fn kr_x11_open(u64 xw, u64 display_str, u64 xauth_path, u64 win_w, u64 win_h) ->
     store32(tx + 24, root_visual)
     store32(tx + 28, 0x00000801) // CWBackPixmap (0x1) | CWEventMask (0x800)
     store32(tx + 32, 0)          // None (no auto-clear flash on resize!)
-    // KeyPress(1) | ButtonPress(4) | Exposure(0x8000) | StructureNotify(0x20000)
-    store32(tx + 36, 0x00028005)
+    // KeyPress(1) | ButtonPress(4) | ButtonRelease(8) | Button1Motion(0x100) | Exposure(0x8000) | StructureNotify(0x20000)
+    store32(tx + 36, 0x0002810D)
     if xw_write_exact(fd, tx, 40) < 0 { return 0 - 7 }
 
     // CreateGC (opcode 55): 20 bytes, GCGraphicsExposures (0x10000) = 0 (no NoExpose spam on CopyArea)
@@ -354,11 +354,15 @@ fn kr_x11_open(u64 xw, u64 display_str, u64 xauth_path, u64 win_w, u64 win_h) ->
         xw_write_exact(fd, kr_icon_32x32_bgra(), 4096)
     }
 
-    // Intern WM_PROTOCOLS & WM_DELETE_WINDOW and register close handler
+    // Intern WM_PROTOCOLS, WM_DELETE_WINDOW, _NET_WM_STATE, _NET_WM_STATE_FULLSCREEN
     u64 a_prot = xw_intern_atom(xw, "WM_PROTOCOLS", 12)
     u64 a_del  = xw_intern_atom(xw, "WM_DELETE_WINDOW", 16)
+    u64 a_wms  = xw_intern_atom(xw, "_NET_WM_STATE", 13)
+    u64 a_fs   = xw_intern_atom(xw, "_NET_WM_STATE_FULLSCREEN", 24)
     store64(xw + 0x38, a_prot)
     store64(xw + 0x40, a_del)
+    store64(xw + 0x70, a_wms)
+    store64(xw + 0x78, a_fs)
     if a_prot != 0 && a_del != 0 {
         store32(tx + 512, a_del)
         xw_change_prop(xw, a_prot, 4, 32, tx + 512, 1) // ATOM = 4
@@ -499,6 +503,23 @@ fn x11_poll_event(u64 xw, u64 out_ev) -> u64 {
             store64(out_ev + 16, ex)
             store64(out_ev + 24, ey)
             return 2
+        } else if code == 5 {
+            // ButtonRelease
+            u64 btn = load8(rx + 1)
+            store64(out_ev + 0, 5)
+            store64(out_ev + 8, btn)
+            return 5
+        } else if code == 6 {
+            // MotionNotify (only delivered while Button1 held via Button1MotionMask)
+            i64 ex = load16(rx + 24)
+            i64 ey = load16(rx + 26)
+            if (ex & 0x8000) != 0 { ex = ex | 0xFFFFFFFFFFFF0000 }
+            if (ey & 0x8000) != 0 { ey = ey | 0xFFFFFFFFFFFF0000 }
+            store64(out_ev + 0, 6)
+            store64(out_ev + 8, 1)
+            store64(out_ev + 16, ex)
+            store64(out_ev + 24, ey)
+            return 6
         } else if code == 22 {
             // ConfigureNotify: width at rx+20, height at rx+22
             u64 nw = load16(rx + 20)
@@ -518,6 +539,34 @@ fn x11_poll_event(u64 xw, u64 out_ev) -> u64 {
         // Ignore Expose / MapNotify / ReparentNotify / etc. and continue draining immediately
     }
     return 0
+}
+
+fn kr_x11_toggle_fullscreen(u64 xw) {
+    i64 fd = load64(xw + 0x00)
+    u64 root = load64(xw + 0x08)
+    u64 win  = load64(xw + 0x28)
+    u64 a_wms = load64(xw + 0x70)
+    u64 a_fs  = load64(xw + 0x78)
+    if fd < 0 || a_wms == 0 || a_fs == 0 { return }
+    u64 tx = xw + 0x100
+    u64 i = 0
+    while i < 44 { store8(tx + i, 0); i = i + 1 }
+    // SendEvent (opcode 25): 44 bytes = 11 dwords
+    store8(tx + 0, 25)
+    store8(tx + 1, 0)          // propagate = False
+    store16(tx + 2, 11)        // 44 / 4
+    store32(tx + 4, root)      // destination = root window
+    store32(tx + 8, 0x00180000) // SubstructureRedirectMask | SubstructureNotifyMask
+    // Embedded 32-byte ClientMessage event at tx+12
+    store8(tx + 12, 33)        // ClientMessage
+    store8(tx + 13, 32)        // format = 32
+    store32(tx + 16, win)      // window
+    store32(tx + 20, a_wms)    // type = _NET_WM_STATE
+    store32(tx + 24, 2)        // _NET_WM_STATE_TOGGLE
+    store32(tx + 28, a_fs)     // _NET_WM_STATE_FULLSCREEN
+    store32(tx + 32, 0)
+    store32(tx + 36, 1)        // source = normal application
+    xw_write_exact(fd, tx, 44)
 }
 
 fn kr_x11_close(u64 xw) {
