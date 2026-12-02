@@ -2,6 +2,12 @@
 
 All notable changes to **SpicyRift** are documented in this file.
 
+## [0.2.1] - 2026-12-03
+
+### Fixed
+- **Whisper model path resolution (`src/whisper_sync.kr`):** Resolves `models/whisper-tiny.en/` across `./` → `<exe_dir>/` (via `/proc/self/exe` on Linux) → `<parent_of_tracks_dir>/` (portable Linux + Windows fallback), fixing silent auto-sync failure when launched from a desktop shortcut or outside the project directory.
+- **Linux `.desktop` launcher (`Makefile`):** Added `Path=<install_dir>` to `make install-desktop` so desktop-launched sessions start in the install directory.
+
 ## [0.2.0] - 2026-12-02
 
 ### Added

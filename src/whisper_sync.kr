@@ -1005,20 +1005,96 @@ fn ws_fmt_ts(u64 dst, u64 pos, u64 ms, u64 lbr, u64 rbr) -> u64 {
     return pos + 10
 }
 
+fn ws_str_copy(u64 dst, u64 src, u64 cap) -> u64 {
+    u64 i = 0
+    while i + 1 < cap {
+        u64 c = load8(src + i)
+        if c == 0 { break }
+        store8(dst + i, c)
+        i = i + 1
+    }
+    store8(dst + i, 0)
+    return i
+}
+
+fn ws_join_path(u64 dst, u64 dir, u64 dir_len, u64 suffix, u64 cap) -> u64 {
+    u64 i = 0
+    while i < dir_len && i + 1 < cap {
+        store8(dst + i, load8(dir + i))
+        i = i + 1
+    }
+    u64 j = 0
+    while i + 1 < cap {
+        u64 c = load8(suffix + j)
+        if c == 0 { break }
+        store8(dst + i, c)
+        i = i + 1
+        j = j + 1
+    }
+    store8(dst + i, 0)
+    return i
+}
+
+fn ws_open_model_with_base(u64 st_ctx, u64 base, u64 base_len, u64 p_st, u64 p_vb) -> i64 {
+    ws_join_path(p_st, base, base_len, "models/whisper-tiny.en/model.safetensors", 500)
+    if ws_st_open(st_ctx, p_st) < 0 { return 0 - 1 }
+    ws_join_path(p_vb, base, base_len, "models/whisper-tiny.en/vocab.json", 500)
+    if ws_vocab_load(p_vb, st_ctx + 64, st_ctx + 72, st_ctx + 80) < 0 {
+        ws_st_close(st_ctx)
+        return 0 - 2
+    }
+    return 0
+}
+
+fn ws_open_model_any(u64 st_ctx, u64 mp3_path) -> i64 {
+    u64 p_base = st_ctx + 1024
+    u64 p_st   = st_ctx + 1536
+    u64 p_vb   = st_ctx + 2048
+    // 1. Try current working directory: ./models/whisper-tiny.en/...
+    if ws_open_model_with_base(st_ctx, "./", 2, p_st, p_vb) == 0 { return 0 }
+    // 2. On Linux, try <exe_dir>/models/whisper-tiny.en/... via /proc/self/exe
+    if get_target_os() == 0 {
+        i64 n = syscall_raw(89, "/proc/self/exe", p_base, 480, 0, 0, 0)
+        if n > 0 {
+            store8(p_base + n, 0)
+            i64 k = n - 1
+            while k >= 0 {
+                if load8(p_base + k) == 47 { break }
+                k = k - 1
+            }
+            if k >= 0 {
+                if ws_open_model_with_base(st_ctx, p_base, k + 1, p_st, p_vb) == 0 { return 0 }
+            }
+        }
+    }
+    // 3. Portable fallback (Linux + Windows): <parent_of_track_dir>/models/whisper-tiny.en/...
+    u64 mlen = ws_str_copy(p_base, mp3_path, 480)
+    i64 slashes = 0
+    i64 p = mlen - 1
+    while p >= 0 {
+        u64 ch = load8(p_base + p)
+        if ch == 47 || ch == 92 {
+            slashes = slashes + 1
+            if slashes == 2 {
+                if ws_open_model_with_base(st_ctx, p_base, p + 1, p_st, p_vb) == 0 { return 0 }
+                break
+            }
+        }
+        p = p - 1
+    }
+    return 0 - 1
+}
+
 fn kr_whisper_sync_track(u64 mp3_path, u64 txt_path, u64 out_lrc_path) -> i64 {
-    // 1. Open Whisper tiny.en safetensors + vocab.json
+    // 1. Open Whisper tiny.en safetensors + vocab.json (cwd -> <exe_dir> -> <parent_of_tracks>)
     u64 st_ctx = ws_mmap(4096)
-    if ws_st_open(st_ctx, "./models/whisper-tiny.en/model.safetensors") < 0 {
+    if ws_open_model_any(st_ctx, mp3_path) < 0 {
         ws_munmap(st_ctx, 4096)
         return 0 - 1
     }
-    u64 ht = 0; u64 vpool = 0; u64 vpool_sz = 0
-    if ws_vocab_load("./models/whisper-tiny.en/vocab.json", st_ctx + 64, st_ctx + 72, st_ctx + 80) < 0 {
-        ws_st_close(st_ctx); ws_munmap(st_ctx, 4096); return 0 - 2
-    }
-    ht       = load64(st_ctx + 64)
-    vpool    = load64(st_ctx + 72)
-    vpool_sz = load64(st_ctx + 80)
+    u64 ht       = load64(st_ctx + 64)
+    u64 vpool    = load64(st_ctx + 72)
+    u64 vpool_sz = load64(st_ctx + 80)
 
     // 2. Decode MP3 -> 16 kHz mono f32 via our pure-KernRift mp3_decoder.kr!
     u64 sbuf = st_ctx + 256

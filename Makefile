@@ -26,7 +26,7 @@ run: $(TARGET)
 
 install-desktop: $(TARGET)
 	@mkdir -p $(HOME)/.local/share/applications
-	@printf '[Desktop Entry]\nType=Application\nName=SpicyRift\nComment=Pure KernRift MP3 & Karaoke Lyrics Player\nExec=%s/spicy_player %s/tracks\nIcon=%s/assets/icon.png\nTerminal=false\nCategories=AudioVideo;Audio;Player;\nStartupWMClass=SpicyRift\n' "$$(pwd)" "$$(pwd)" "$$(pwd)" > $(HOME)/.local/share/applications/spicyrift.desktop
+	@printf '[Desktop Entry]\nType=Application\nName=SpicyRift\nComment=Pure KernRift MP3 & Karaoke Lyrics Player\nPath=%s\nExec=%s/spicy_player %s/tracks\nIcon=%s/assets/icon.png\nTerminal=false\nCategories=AudioVideo;Audio;Player;\nStartupWMClass=SpicyRift\n' "$$(pwd)" "$$(pwd)" "$$(pwd)" "$$(pwd)" > $(HOME)/.local/share/applications/spicyrift.desktop
 	@update-desktop-database $(HOME)/.local/share/applications 2>/dev/null || true
 
 clean:
