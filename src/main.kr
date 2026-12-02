@@ -10,6 +10,7 @@ import "x11_wire.kr"
 import "app_ui.kr"
 import "dbus_mpris.kr"
 import "whisper_sync.kr"
+import "media_extras.kr"
 
 fn kr_x11_poll_event(u64 xw, u64 ev) -> u64 { return x11_poll_event(xw, ev) }
 
@@ -363,6 +364,16 @@ fn rt_load_current_track(u64 rt) {
             syscall_raw(3, lfd, 0, 0, 0, 0, 0)
         }
     }
+    if kr_lyrics_count(st) == 0 {
+        u64 ubuf = rt_mmap(65536)
+        if ubuf != 0 {
+            u64 ulen = kr_id3_extract_uslt(buf, sz, ubuf, 65500)
+            if ulen > 0 {
+                kr_lyrics_parse(st, ubuf, ulen, dur_ms)
+            }
+            rt_munmap(ubuf, 65536)
+        }
+    }
 
     // Swap active stream under audio spinlock
     kr_lock(rt + 0x28)
@@ -496,6 +507,23 @@ fn rt_add_mp3_path(u64 rt, u64 path) {
         i = i + 1
     }
 
+    // Override filename title with ID3v2 Artist - Title when present
+    i64 hfd = syscall_raw(2, path, 0, 0, 0, 0, 0)
+    if hfd >= 0 {
+        u64 hbuf = rt_mmap(32768)
+        if hbuf != 0 {
+            i64 hn = syscall_raw(0, hfd, hbuf, 32768, 0, 0, 0)
+            if hn > 16 {
+                u64 id3t = rt + 0x900
+                if kr_id3_parse_title(hbuf, hn, id3t, 240) > 0 {
+                    rt_strcpy(title, id3t, 250)
+                }
+            }
+            rt_munmap(hbuf, 32768)
+        }
+        syscall_raw(3, hfd, 0, 0, 0, 0, 0)
+    }
+
     // Check <stem>.lrc, then <stem>.txt via SYS_access (21, R_OK=4)
     u64 slen = rt_strcpy(stem, path, 245)
     d = slen
@@ -604,6 +632,7 @@ fn kr_audio_thread(u64 rt) {
         u64 nfr     = load64(rt + 0x80)
         if playing == 0 || raw == 0 || nfr == 0 {
             store64(rt + 0xB8, (load64(rt + 0xB8) * 218) >> 8)
+            kr_vis_decay(rt + 0xB00)
             kr_unlock(rt + 0x28)
             rt_sleep_ms(ts, 12)
             continue
@@ -612,6 +641,7 @@ fn kr_audio_thread(u64 rt) {
         if cur_fr >= nfr {
             store64(rt + 0xA8, 1) // track_ended = 1
             store64(rt + 0xB8, (load64(rt + 0xB8) * 205) >> 8)
+            kr_vis_decay(rt + 0xB00)
             kr_unlock(rt + 0x28)
             rt_sleep_ms(ts, 12)
             continue
@@ -663,6 +693,7 @@ fn kr_audio_thread(u64 rt) {
             if rms > 255 { rms = 255 }
             u64 prev = load64(rt + 0xB8)
             store64(rt + 0xB8, (prev * 166 + rms * 90) >> 8)
+            kr_vis_update(rt + 0xB00, pcm, got)
         }
         u64 is_open = load64(rt + 0xC0)
         kr_unlock(rt + 0x28)
@@ -753,6 +784,139 @@ fn kr_sync_thread(u64 rt) {
     rt_munmap(scratch, 4096)
 }
 
+fn rt_pick_mp3_linux(u64 envp, u64 out_path, u64 cap) -> u64 {
+    if cap < 16 { return 0 }
+    store8(out_path, 0)
+    u64[1] pfds
+    pfds[0] = 0
+    if syscall_raw(22, pfds, 0, 0, 0, 0, 0) < 0 { return 0 } // SYS_pipe
+    i64 rfd = load32(pfds + 0)
+    i64 wfd = load32(pfds + 4)
+    i64 pid = syscall_raw(57, 0, 0, 0, 0, 0, 0) // SYS_fork
+    if pid == 0 {
+        syscall_raw(3, rfd, 0, 0, 0, 0, 0)
+        syscall_raw(33, wfd, 1, 0, 0, 0, 0) // dup2(wfd, stdout)
+        syscall_raw(3, wfd, 0, 0, 0, 0, 0)
+        // Try kdialog (KDE), then zenity (GNOME/GTK)
+        u64[6] av1
+        av1[0] = "/usr/bin/kdialog"
+        av1[1] = "--getopenfilename"
+        av1[2] = "."
+        av1[3] = "*.mp3|MP3 Audio"
+        av1[4] = 0; av1[5] = 0
+        syscall_raw(59, av1[0], av1, envp, 0, 0, 0)
+        u64[6] av2
+        av2[0] = "/usr/bin/zenity"
+        av2[1] = "--file-selection"
+        av2[2] = "--title=Add MP3 Track"
+        av2[3] = "--file-filter=MP3 Audio (*.mp3) | *.mp3"
+        av2[4] = 0; av2[5] = 0
+        syscall_raw(59, av2[0], av2, envp, 0, 0, 0)
+        syscall_raw(231, 1, 0, 0, 0, 0, 0)
+    }
+    syscall_raw(3, wfd, 0, 0, 0, 0, 0)
+    u64 got = 0
+    if pid > 0 {
+        while got + 1 < cap {
+            i64 r = syscall_raw(0, rfd, out_path + got, cap - 1 - got, 0, 0, 0)
+            if r <= 0 { break }
+            got = got + r
+        }
+        u64[1] wst
+        syscall_raw(61, pid, wst, 0, 0, 0, 0) // SYS_wait4
+    }
+    syscall_raw(3, rfd, 0, 0, 0, 0, 0)
+    while got > 0 && (load8(out_path + got - 1) == 10 || load8(out_path + got - 1) == 13) {
+        got = got - 1
+    }
+    store8(out_path + got, 0)
+    if got > 0 { return 1 }
+    return 0
+}
+
+fn rt_get_cfg_path_linux(u64 out_buf, u64 cap) {
+    if cap < 32 { return }
+    i64 n = syscall_raw(89, "/proc/self/exe", out_buf, cap - 16, 0, 0, 0) // SYS_readlink
+    if n <= 0 {
+        rt_strcpy(out_buf, "./spicyrift.cfg", cap)
+        return
+    }
+    store8(out_buf + n, 0)
+    i64 i = n - 1
+    while i >= 0 {
+        if load8(out_buf + i) == 47 { break }
+        i = i - 1
+    }
+    u64 pos = 0
+    if i >= 0 { pos = i + 1 }
+    rt_strcpy(out_buf + pos, "spicyrift.cfg", cap - pos)
+}
+
+fn rt_dir_of(u64 path, u64 out_dir, u64 cap) {
+    u64 sbuf = rt_mmap(256)
+    if sbuf != 0 {
+        if syscall_raw(4, path, sbuf, 0, 0, 0, 0) == 0 && (load32(sbuf + 24) & 0xF000) == 0x4000 {
+            rt_munmap(sbuf, 256)
+            rt_strcpy(out_dir, path, cap)
+            return
+        }
+        rt_munmap(sbuf, 256)
+    }
+    u64 n = rt_strlen(path)
+    i64 i = n - 1
+    while i >= 0 {
+        if load8(path + i) == 47 { break }
+        i = i - 1
+    }
+    if i > 0 {
+        if i >= cap { i = cap - 1 }
+        u64 k = 0
+        while k < i { store8(out_dir + k, load8(path + k)); k = k + 1 }
+        store8(out_dir + i, 0)
+    }
+}
+
+fn rt_save_cfg(u64 rt) {
+    u64 st = load64(rt + 0x30)
+    kr_cfg_save(rt + 0xC00, load64(rt + 0xB0), kr_queue_is_shuffle(st), kr_queue_is_repeat(st), rt + 0xD00)
+}
+
+fn rt_add_mp3_dialog(u64 rt, u64 envp) {
+    u64 st = load64(rt + 0x30)
+    u64 prev = kr_queue_count(st)
+    u64 pbuf = rt + 0xA00
+    if rt_pick_mp3_linux(envp, pbuf, 250) != 0 {
+        rt_scan_path(rt, pbuf)
+        rt_dir_of(pbuf, rt + 0xD00, 250)
+        rt_save_cfg(rt)
+        if prev == 0 && kr_queue_count(st) > 0 {
+            rt_load_current_track(rt)
+        }
+    }
+}
+
+fn rt_ingest_dropped(u64 rt) {
+    u64 st = load64(rt + 0x30)
+    u64 xw = load64(rt + 0x50)
+    u64 cnt = kr_x11_drop_count(xw)
+    if cnt == 0 { return }
+    u64 prev = kr_queue_count(st)
+    u64 i = 0
+    while i < cnt {
+        u64 p = kr_x11_drop_path(xw, i)
+        if p != 0 && load8(p) != 0 {
+            rt_scan_path(rt, p)
+            if i == 0 { rt_dir_of(p, rt + 0xD00, 250) }
+        }
+        i = i + 1
+    }
+    kr_x11_drop_clear(xw)
+    rt_save_cfg(rt)
+    if prev == 0 && kr_queue_count(st) > 0 {
+        rt_load_current_track(rt)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Main Entrypoint (krc --emit=elfexe fills cli_argc, cli_argv, cli_envp)
 // ---------------------------------------------------------------------------
@@ -762,7 +926,7 @@ fn main() {
     u64 envp = cli_envp
 
     // Allocate all W^X workspaces via anonymous mmap
-    u64 rt      = rt_mmap(4096)
+    u64 rt      = rt_mmap(8192)
     u64 st      = rt_mmap(512 * 1024)
     u64 mp3dec  = rt_mmap(65536)
     u64 krau    = rt_mmap(8192)
@@ -837,8 +1001,15 @@ fn main() {
         }
     }
 
-    // Populate queue from CLI args or ./tracks
+    // Load or auto-create <exe_dir>/spicyrift.cfg
+    rt_get_cfg_path_linux(rt + 0xC00, 250)
+    u64[3] cfg_vals
+    kr_cfg_load_or_create(rt + 0xC00, cfg_vals, rt + 0xD00)
+    store64(rt + 0xB0, cfg_vals[0])
+
+    // Populate queue from CLI args, saved config folder, or ./tracks
     kr_queue_clear(st)
+    kr_queue_set_repeat(st, cfg_vals[2])
     if argc > 1 {
         u64 ai = 1
         while ai < argc {
@@ -846,7 +1017,15 @@ fn main() {
             ai = ai + 1
         }
     } else {
-        rt_scan_path(rt, "./tracks")
+        if load8(rt + 0xD00) != 0 {
+            rt_scan_path(rt, rt + 0xD00)
+        }
+        if kr_queue_count(st) == 0 {
+            rt_scan_path(rt, "./tracks")
+        }
+    }
+    if cfg_vals[1] != 0 && kr_queue_count(st) > 1 {
+        kr_queue_toggle_shuffle(st, 12345)
     }
 
     // Open pure-KernRift X11 window
@@ -868,6 +1047,7 @@ fn main() {
     store64(ui + 0x30, kr_font_blob(16))
     store64(ui + 0x38, kr_font_blob(24))
     store64(ui + 0x40, kr_font_blob(32))
+    store64(ui + 0x810, rt + 0xB00)
 
     // Load initial track & spawn audio + MPRIS2 + background Whisper auto-sync threads
     if kr_queue_count(st) > 0 { rt_load_current_track(rt) }
@@ -956,6 +1136,9 @@ fn main() {
         if (flags & 64) != 0 { store64(rt + 0xB0, load64(ui + 0xE8)) }
         if (flags & 128) != 0 { rt_save_current_lrc(rt) }
         if (flags & 256) != 0 { kr_x11_toggle_fullscreen(xw) }
+        if (flags & 512) != 0 { rt_add_mp3_dialog(rt, envp) }
+        if (flags & 1024) != 0 { rt_save_cfg(rt) }
+        if (flags & 2048) != 0 { rt_ingest_dropped(rt) }
 
         store64(ui + 0x58, load64(rt + 0x08))
         store64(ui + 0x60, load64(rt + 0xB0))

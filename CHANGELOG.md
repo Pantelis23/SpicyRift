@@ -2,6 +2,15 @@
 
 All notable changes to **SpicyRift** are documented in this file.
 
+## [0.2.0] - 2026-12-02
+
+### Added
+- **48-bar studio spectrum visualizer (`src/media_extras.kr`):** Native-rate parabolic-window Goertzel DSP across 48 logarithmic bands with smooth attack/decay and peak-hold caps. Switchable between lyrics and visualizer via the `VISUAL` / `LYRICS` pill or `V` hotkey.
+- **ID3v2.3 / ID3v2.4 metadata & embedded lyrics:** Parses `TIT2` (title), `TPE1` (artist), and `USLT` (unsynchronized lyrics) directly from MP3 headers with UTF-8 / UTF-16 / Latin-1 decoding.
+- **Native drag-and-drop:** Linux X11 `Xdnd` v5 (`XdndEnter`/`XdndPosition`/`XdndDrop`/`SelectionNotify` URI-list decoding) and Windows Win32 `WM_DROPFILES` (`DragAcceptFiles`/`DragQueryFileA`) to drop `.mp3` files or folders straight onto the window.
+- **Queue management & Repeat-One:** Mouse-wheel scrolling in the queue drawer, per-row `×` remove button, and Repeat-One toggle (`REP 1` / `ALL` pill and `R` hotkey).
+- **Persistent settings (`spicyrift.cfg`):** Automatically creates and saves `<exe_dir>/spicyrift.cfg` (volume, shuffle, repeat mode, visualizer toggle, last directory/track) across launches on both Linux and Windows.
+
 ## [0.1.1] - 2026-11-30
 
 ### Added

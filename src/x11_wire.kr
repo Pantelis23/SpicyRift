@@ -368,6 +368,25 @@ fn kr_x11_open(u64 xw, u64 display_str, u64 xauth_path, u64 win_w, u64 win_h) ->
         xw_change_prop(xw, a_prot, 4, 32, tx + 512, 1) // ATOM = 4
     }
 
+    // Intern Xdnd v5 atoms for drag-and-drop
+    u64 a_xa = xw_intern_atom(xw, "XdndAware", 9)
+    store64(xw + 0x2510, a_xa)
+    store64(xw + 0x2518, xw_intern_atom(xw, "XdndEnter", 9))
+    store64(xw + 0x2520, xw_intern_atom(xw, "XdndPosition", 12))
+    store64(xw + 0x2528, xw_intern_atom(xw, "XdndStatus", 10))
+    store64(xw + 0x2530, xw_intern_atom(xw, "XdndDrop", 8))
+    store64(xw + 0x2538, xw_intern_atom(xw, "XdndFinished", 12))
+    store64(xw + 0x2540, xw_intern_atom(xw, "XdndSelection", 13))
+    store64(xw + 0x2548, xw_intern_atom(xw, "text/uri-list", 13))
+    store64(xw + 0x2550, xw_intern_atom(xw, "XdndActionCopy", 14))
+    store64(xw + 0x2558, xw_intern_atom(xw, "SPICY_DROP", 10))
+    store64(xw + 0x2560, 0)
+    store64(xw + 0x2600, 0)
+    if a_xa != 0 {
+        store32(tx + 512, 5) // Xdnd version 5
+        xw_change_prop(xw, a_xa, 4, 32, tx + 512, 1) // XA_ATOM = 4
+    }
+
     // Fetch keyboard mapping for keycode -> keysym lookup
     xw_fetch_keymap(xw)
 
@@ -458,6 +477,120 @@ fn kr_x11_present(u64 xw, u64 fb_ptr, u64 w, u64 h) -> i64 {
     return 0
 }
 
+fn xw_hex_val(u64 c) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return 0 - 1
+}
+
+fn xw_parse_uri_list(u64 xw, u64 data, u64 len) -> u64 {
+    u64 cnt = 0
+    u64 p = 0
+    while p < len && cnt < 16 {
+        while p < len && (load8(data + p) == 13 || load8(data + p) == 10 || load8(data + p) == 32) { p = p + 1 }
+        if p >= len { break }
+        u64 ls = p
+        while p < len && load8(data + p) != 13 && load8(data + p) != 10 { p = p + 1 }
+        u64 le = p
+        if le - ls > 7 && load8(data + ls) == 102 && load8(data + ls + 1) == 105 && load8(data + ls + 2) == 108 && load8(data + ls + 3) == 101 && load8(data + ls + 4) == 58 && load8(data + ls + 5) == 47 && load8(data + ls + 6) == 47 {
+            u64 s = ls + 7
+            // Skip optional host (e.g., "localhost") until '/'
+            while s < le && load8(data + s) != 47 { s = s + 1 }
+            u64 dst = xw + 0x2608 + cnt * 256
+            u64 d = 0
+            while s < le && d < 254 {
+                u64 ch = load8(data + s)
+                if ch == 37 && s + 2 < le {
+                    i64 hi = xw_hex_val(load8(data + s + 1))
+                    i64 lo = xw_hex_val(load8(data + s + 2))
+                    if hi >= 0 && lo >= 0 {
+                        store8(dst + d, (hi << 4) | lo)
+                        d = d + 1
+                        s = s + 3
+                        continue
+                    }
+                }
+                store8(dst + d, ch)
+                d = d + 1
+                s = s + 1
+            }
+            store8(dst + d, 0)
+            if d > 1 { cnt = cnt + 1 }
+        }
+    }
+    store64(xw + 0x2600, cnt)
+    return cnt
+}
+
+fn xw_xdnd_send_cm(u64 xw, u64 dst_win, u64 msg_type, u64 d0, u64 d1, u64 d2, u64 d3, u64 d4) {
+    i64 fd = load64(xw + 0x00)
+    if fd < 0 || dst_win == 0 || msg_type == 0 { return }
+    u64 tx = xw + 0x100
+    u64 i = 0
+    while i < 44 { store8(tx + i, 0); i = i + 1 }
+    store8(tx + 0, 25)         // SendEvent
+    store8(tx + 1, 0)          // propagate = False
+    store16(tx + 2, 11)        // 44 / 4
+    store32(tx + 4, dst_win)
+    store32(tx + 8, 0)         // event_mask = 0
+    store8(tx + 12, 33)        // ClientMessage
+    store8(tx + 13, 32)        // format = 32
+    store32(tx + 16, dst_win)
+    store32(tx + 20, msg_type)
+    store32(tx + 24, d0)
+    store32(tx + 28, d1)
+    store32(tx + 32, d2)
+    store32(tx + 36, d3)
+    store32(tx + 40, d4)
+    xw_write_exact(fd, tx, 44)
+}
+
+fn xw_xdnd_read_prop(u64 xw, u64 prop_atom) -> u64 {
+    i64 fd = load64(xw + 0x00)
+    u64 win = load64(xw + 0x28)
+    if fd < 0 || prop_atom == 0 { return 0 }
+    u64 tx = xw + 0x100
+    store8(tx + 0, 20)         // GetProperty
+    store8(tx + 1, 1)          // delete = True
+    store16(tx + 2, 6)         // 24 / 4
+    store32(tx + 4, win)
+    store32(tx + 8, prop_atom)
+    store32(tx + 12, 0)        // AnyPropertyType
+    store32(tx + 16, 0)        // long_offset
+    store32(tx + 20, 950)      // long_length (3800 bytes)
+    if xw_write_exact(fd, tx, 24) < 0 { return 0 }
+
+    u64 rx = xw + 0x1100
+    u64 tries = 0
+    while tries < 32 {
+        if xw_read_exact(fd, rx, 32) < 0 { return 0 }
+        if load8(rx) == 1 {
+            u64 extra = load32(rx + 4) * 4
+            u64 vlen  = load32(rx + 16)
+            u64 to_rd = extra
+            if to_rd > 3800 { to_rd = 3800 }
+            if to_rd > 0 {
+                if xw_read_exact(fd, rx + 32, to_rd) < 0 { return 0 }
+            }
+            u64 rem = extra - to_rd
+            while rem > 0 {
+                u64 c = rem; if c > 256 { c = 256 }
+                if xw_read_exact(fd, tx, c) < 0 { break }
+                rem = rem - c
+            }
+            if vlen > to_rd { vlen = to_rd }
+            return xw_parse_uri_list(xw, rx + 32, vlen)
+        }
+        tries = tries + 1
+    }
+    return 0
+}
+
+fn kr_x11_drop_count(u64 xw) -> u64 { return load64(xw + 0x2600) }
+fn kr_x11_drop_path(u64 xw, u64 idx) -> u64 { return xw + 0x2608 + idx * 256 }
+fn kr_x11_drop_clear(u64 xw) { store64(xw + 0x2600, 0) }
+
 // Non-blocking poll for one X11 event.
 // Writes to out_ev (4 * u64): [type, a, b, c]
 //   type 0 = none
@@ -465,6 +598,10 @@ fn kr_x11_present(u64 xw, u64 fb_ptr, u64 w, u64 h) -> i64 {
 //   type 2 = ButtonPress (a = button, b = x, c = y)
 //   type 3 = Resize (a = width, b = height)
 //   type 4 = Close (WM_DELETE_WINDOW)
+//   type 5 = ButtonRelease (a = button)
+//   type 6 = MotionNotify (a = 1, b = x, c = y)
+//   type 7 = Wheel (a = 1 up / 0 down, b = x, c = y)
+//   type 8 = DropFiles (read via kr_x11_drop_count / kr_x11_drop_path)
 fn x11_poll_event(u64 xw, u64 out_ev) -> u64 {
     store64(out_ev + 0, 0)
     i64 fd = load64(xw + 0x00)
@@ -498,6 +635,13 @@ fn x11_poll_event(u64 xw, u64 out_ev) -> u64 {
             u64 btn = load8(rx + 1)
             u64 ex  = load16(rx + 24)
             u64 ey  = load16(rx + 26)
+            if btn == 4 || btn == 5 {
+                store64(out_ev + 0, 7)
+                if btn == 4 { store64(out_ev + 8, 1) } else { store64(out_ev + 8, 0) }
+                store64(out_ev + 16, ex)
+                store64(out_ev + 24, ey)
+                return 7
+            }
             store64(out_ev + 0, 2)
             store64(out_ev + 8, btn)
             store64(out_ev + 16, ex)
@@ -506,6 +650,7 @@ fn x11_poll_event(u64 xw, u64 out_ev) -> u64 {
         } else if code == 5 {
             // ButtonRelease
             u64 btn = load8(rx + 1)
+            if btn == 4 || btn == 5 { continue }
             store64(out_ev + 0, 5)
             store64(out_ev + 8, btn)
             return 5
@@ -528,12 +673,50 @@ fn x11_poll_event(u64 xw, u64 out_ev) -> u64 {
             store64(out_ev + 8, nw)
             store64(out_ev + 16, nh)
             return 3
+        } else if code == 31 {
+            // SelectionNotify: property at rx+20
+            u64 prop = load32(rx + 20)
+            u64 cnt = 0
+            if prop != 0 { cnt = xw_xdnd_read_prop(xw, prop) }
+            u64 src_w = load64(xw + 0x2560)
+            if src_w != 0 {
+                u64 acc = 0
+                if cnt > 0 { acc = 1 }
+                xw_xdnd_send_cm(xw, src_w, load64(xw + 0x2538), load64(xw + 0x28), acc, load64(xw + 0x2550), 0, 0)
+            }
+            if cnt > 0 {
+                store64(out_ev + 0, 8)
+                store64(out_ev + 8, cnt)
+                return 8
+            }
         } else if code == 33 {
-            // ClientMessage: data[0] at rx+12
-            u64 atom = load32(rx + 12)
-            if atom == load64(xw + 0x40) {
+            // ClientMessage: type at rx+8, data[0..4] at rx+12..rx+31
+            u64 mtype = load32(rx + 8)
+            u64 d0    = load32(rx + 12)
+            if d0 == load64(xw + 0x40) {
                 store64(out_ev + 0, 4)
                 return 4
+            } else if mtype != 0 && mtype == load64(xw + 0x2518) {
+                // XdndEnter
+                store64(xw + 0x2560, d0)
+            } else if mtype != 0 && mtype == load64(xw + 0x2520) {
+                // XdndPosition -> accept with XdndStatus
+                store64(xw + 0x2560, d0)
+                xw_xdnd_send_cm(xw, d0, load64(xw + 0x2528), load64(xw + 0x28), 1, 0, 0, load64(xw + 0x2550))
+            } else if mtype != 0 && mtype == load64(xw + 0x2530) {
+                // XdndDrop -> ConvertSelection(XdndSelection, text/uri-list, SPICY_DROP)
+                store64(xw + 0x2560, d0)
+                u64 ts = load32(rx + 20)
+                u64 tx = xw + 0x100
+                store8(tx + 0, 24)
+                store8(tx + 1, 0)
+                store16(tx + 2, 6)
+                store32(tx + 4, load64(xw + 0x28))
+                store32(tx + 8, load64(xw + 0x2540))
+                store32(tx + 12, load64(xw + 0x2548))
+                store32(tx + 16, load64(xw + 0x2558))
+                store32(tx + 20, ts)
+                xw_write_exact(fd, tx, 24)
             }
         }
         // Ignore Expose / MapNotify / ReparentNotify / etc. and continue draining immediately

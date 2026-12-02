@@ -18,6 +18,7 @@ backup_option1/build/
 backup_option1/spicy_player
 
 # Misc
+spicyrift.cfg
 src/main_android.kr
 __pycache__/
 *.pyc

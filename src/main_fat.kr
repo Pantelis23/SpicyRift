@@ -14,6 +14,7 @@ import "win32_platform.kr"
 import "app_ui.kr"
 import "dbus_mpris.kr"
 import "whisper_sync.kr"
+import "media_extras.kr"
 
 static u64 cli_argc = 0
 static u64 cli_argv = 0
@@ -453,6 +454,14 @@ fn rt_load_current_track(u64 rt) {
             rt_munmap(lbuf, lsz + 16)
         }
     }
+    if kr_lyrics_count(st) == 0 {
+        u64 ubuf = rt_mmap(65536)
+        if ubuf != 0 {
+            u64 ulen = kr_id3_extract_uslt(buf, fsz, ubuf, 65500)
+            if ulen > 0 { kr_lyrics_parse(st, ubuf, ulen, dur_ms) }
+            rt_munmap(ubuf, 65536)
+        }
+    }
 }
 
 fn rt_seek_to_ms(u64 rt, i64 target_ms) {
@@ -537,6 +546,33 @@ fn rt_add_mp3_file(u64 rt, u64 full_path) {
     if tlen > 4 { tlen = tlen - 4; store8(title + tlen, 0) }
     u64 i = 0
     while i < tlen { if load8(title + i) == 95 { store8(title + i, 32) }; i = i + 1 }
+
+    // Override filename title with ID3v2 Artist - Title when present
+    u64 hbuf = rt_mmap(32768)
+    if hbuf != 0 {
+        u64 hn = 0
+        if get_target_os() == 2 {
+            u64 hf = CreateFileA(full_path, 0x80000000, 1, 0, 3, 0x80, 0)
+            if hf != 0 && hf != (0 - 1) {
+                u64[1] got_a; got_a[0] = 0
+                ReadFile(hf, hbuf, 32768, got_a, 0)
+                hn = got_a[0] & 0xFFFFFFFF
+                CloseHandle(hf)
+            }
+        } else {
+            i64 hfd = syscall_raw(2, full_path, 0, 0, 0, 0, 0)
+            if hfd >= 0 {
+                i64 r = syscall_raw(0, hfd, hbuf, 32768, 0, 0, 0)
+                if r > 0 { hn = r }
+                syscall_raw(3, hfd, 0, 0, 0, 0, 0)
+            }
+        }
+        if hn > 16 {
+            u64 id3t = rt + 0x900
+            if kr_id3_parse_title(hbuf, hn, id3t, 240) > 0 { rt_strcpy(title, id3t, 240) }
+        }
+        rt_munmap(hbuf, 32768)
+    }
 
     u64 lrc = rt + 0x700
     u64 ln = rt_strcpy(lrc, full_path, 240)
@@ -657,12 +693,14 @@ fn kr_audio_thread(u64 rt) {
         u64 playing = load64(rt + 0x08); u64 raw = load64(rt + 0x68); u64 nfr = load64(rt + 0x80)
         if playing == 0 || raw == 0 || nfr == 0 {
             store64(rt + 0xB8, (load64(rt + 0xB8) * 218) >> 8)
+            kr_vis_decay(rt + 0xB00)
             kr_unlock(rt + 0x28); rt_sleep_ms(ts, 12); continue
         }
         u64 cur_fr = load64(rt + 0x88)
         if cur_fr >= nfr {
             store64(rt + 0xA8, 1)
             store64(rt + 0xB8, (load64(rt + 0xB8) * 205) >> 8)
+            kr_vis_decay(rt + 0xB00)
             kr_unlock(rt + 0x28); rt_sleep_ms(ts, 12); continue
         }
 
@@ -696,6 +734,7 @@ fn kr_audio_thread(u64 rt) {
         if nsamp > 0 {
             u64 rms = rt_isqrt(sum_sq / nsamp); if rms > 255 { rms = 255 }
             store64(rt + 0xB8, (load64(rt + 0xB8) * 166 + rms * 90) >> 8)
+            kr_vis_update(rt + 0xB00, pcm, got)
         }
         u64 is_open = load64(rt + 0xC0)
         kr_unlock(rt + 0x28)
@@ -776,6 +815,115 @@ fn rt_extract_first_arg(u64 cmd, u64 out_buf, u64 cap) -> u64 {
     return o
 }
 
+fn rt_pick_mp3_linux(u64 envp, u64 out_path, u64 cap) -> u64 {
+    if get_target_os() == 2 { return 0 }
+    if cap < 16 { return 0 }
+    store8(out_path, 0)
+    u64[1] pfds
+    pfds[0] = 0
+    if syscall_raw(22, pfds, 0, 0, 0, 0, 0) < 0 { return 0 }
+    i64 rfd = load32(pfds + 0)
+    i64 wfd = load32(pfds + 4)
+    i64 pid = syscall_raw(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0 {
+        syscall_raw(3, rfd, 0, 0, 0, 0, 0)
+        syscall_raw(33, wfd, 1, 0, 0, 0, 0)
+        syscall_raw(3, wfd, 0, 0, 0, 0, 0)
+        u64[6] av1
+        av1[0] = "/usr/bin/kdialog"; av1[1] = "--getopenfilename"; av1[2] = "."; av1[3] = "*.mp3|MP3 Audio"; av1[4] = 0; av1[5] = 0
+        syscall_raw(59, av1[0], av1, envp, 0, 0, 0)
+        u64[6] av2
+        av2[0] = "/usr/bin/zenity"; av2[1] = "--file-selection"; av2[2] = "--title=Add MP3 Track"; av2[3] = "--file-filter=MP3 Audio (*.mp3) | *.mp3"; av2[4] = 0; av2[5] = 0
+        syscall_raw(59, av2[0], av2, envp, 0, 0, 0)
+        syscall_raw(231, 1, 0, 0, 0, 0, 0)
+    }
+    syscall_raw(3, wfd, 0, 0, 0, 0, 0)
+    u64 got = 0
+    if pid > 0 {
+        while got + 1 < cap {
+            i64 r = syscall_raw(0, rfd, out_path + got, cap - 1 - got, 0, 0, 0)
+            if r <= 0 { break }
+            got = got + r
+        }
+        u64[1] wst
+        syscall_raw(61, pid, wst, 0, 0, 0, 0)
+    }
+    syscall_raw(3, rfd, 0, 0, 0, 0, 0)
+    while got > 0 && (load8(out_path + got - 1) == 10 || load8(out_path + got - 1) == 13) { got = got - 1 }
+    store8(out_path + got, 0)
+    if got > 0 { return 1 }
+    return 0
+}
+
+fn rt_get_cfg_path(u64 out_buf, u64 cap) {
+    if get_target_os() == 2 {
+        win_get_cfg_path(out_buf, cap)
+    } else {
+        if cap < 32 { return }
+        i64 n = syscall_raw(89, "/proc/self/exe", out_buf, cap - 16, 0, 0, 0)
+        if n <= 0 { rt_strcpy(out_buf, "./spicyrift.cfg", cap); return }
+        store8(out_buf + n, 0)
+        i64 i = n - 1
+        while i >= 0 { if load8(out_buf + i) == 47 { break }; i = i - 1 }
+        u64 pos = 0; if i >= 0 { pos = i + 1 }
+        rt_strcpy(out_buf + pos, "spicyrift.cfg", cap - pos)
+    }
+}
+
+fn rt_dir_of(u64 path, u64 out_dir, u64 cap) {
+    if get_target_os() == 2 {
+        u64 attr = w64_c1(p_GetFileAttributesA, path) & 0xFFFFFFFF
+        if attr != 0xFFFFFFFF && (attr & 0x10) != 0 { rt_strcpy(out_dir, path, cap); return }
+    } else {
+        u64 sbuf = rt_mmap(256)
+        if sbuf != 0 {
+            if syscall_raw(4, path, sbuf, 0, 0, 0, 0) == 0 && (load32(sbuf + 24) & 0xF000) == 0x4000 {
+                rt_munmap(sbuf, 256); rt_strcpy(out_dir, path, cap); return
+            }
+            rt_munmap(sbuf, 256)
+        }
+    }
+    u64 n = rt_strlen(path)
+    i64 i = n - 1
+    while i >= 0 {
+        u64 c = load8(path + i)
+        if c == 47 || c == 92 { break }
+        i = i - 1
+    }
+    if i > 0 {
+        if i >= cap { i = cap - 1 }
+        u64 k = 0; while k < i { store8(out_dir + k, load8(path + k)); k = k + 1 }
+        store8(out_dir + i, 0)
+    }
+}
+
+fn rt_save_cfg(u64 rt) {
+    u64 st = load64(rt + 0x30)
+    kr_cfg_save(rt + 0xC00, load64(rt + 0xB0), kr_queue_is_shuffle(st), kr_queue_is_repeat(st), rt + 0xD00)
+}
+
+fn rt_ingest_dropped(u64 rt) {
+    u64 st = load64(rt + 0x30)
+    u64 xw = load64(rt + 0x50)
+    u64 cnt = 0
+    if get_target_os() == 2 { cnt = win_drop_count(xw) } else { cnt = kr_x11_drop_count(xw) }
+    if cnt == 0 { return }
+    u64 prev = kr_queue_count(st)
+    u64 i = 0
+    while i < cnt {
+        u64 p = 0
+        if get_target_os() == 2 { p = win_drop_path(xw, i) } else { p = kr_x11_drop_path(xw, i) }
+        if p != 0 && load8(p) != 0 {
+            rt_scan_path(rt, p)
+            if i == 0 { rt_dir_of(p, rt + 0xD00, 250) }
+        }
+        i = i + 1
+    }
+    if get_target_os() == 2 { win_drop_clear(xw) } else { kr_x11_drop_clear(xw) }
+    rt_save_cfg(rt)
+    if prev == 0 && kr_queue_count(st) > 0 { rt_load_current_track(rt) }
+}
+
 // ---------------------------------------------------------------------------
 // Universal Entrypoint
 // ---------------------------------------------------------------------------
@@ -784,7 +932,7 @@ fn main() {
         if win_init_apis() != 0 { rt_exit(1) }
     }
 
-    u64 rt      = rt_mmap(4096)
+    u64 rt      = rt_mmap(8192)
     u64 st      = rt_mmap(512 * 1024)
     u64 mp3dec  = rt_mmap(65536)
     u64 krau    = rt_mmap(32768)
@@ -797,17 +945,25 @@ fn main() {
 
     store64(rt + 0x30, st); store64(rt + 0x38, mp3dec); store64(rt + 0x40, krau)
     store64(rt + 0x48, rscr); store64(rt + 0x50, xw); store64(rt + 0x58, ui)
-    store64(rt + 0x20, dbus_ws); store64(rt + 0xD0, disc); store64(rt + 0xB0, 85)
+    store64(rt + 0x20, dbus_ws); store64(rt + 0xD0, disc)
+
+    // Load or auto-create <exe_dir>/spicyrift.cfg
+    rt_get_cfg_path(rt + 0xC00, 250)
+    u64[3] cfg_vals
+    kr_cfg_load_or_create(rt + 0xC00, cfg_vals, rt + 0xD00)
+    store64(rt + 0xB0, cfg_vals[0])
 
     u64 disp = 0; u64 xauth = 0
     kr_queue_clear(st)
+    kr_queue_set_repeat(st, cfg_vals[2])
 
     if get_target_os() == 2 {
         u64 arg_buf = rt + 0x900
         if rt_extract_first_arg(GetCommandLineA(), arg_buf, 250) > 0 {
             rt_scan_path(rt, arg_buf)
         } else {
-            rt_scan_path(rt, "tracks")
+            if load8(rt + 0xD00) != 0 { rt_scan_path(rt, rt + 0xD00) }
+            if kr_queue_count(st) == 0 { rt_scan_path(rt, "tracks") }
         }
     } else {
         u64 envp = cli_envp
@@ -833,8 +989,12 @@ fn main() {
             u64 ai = 1
             while ai < cli_argc { rt_scan_path(rt, load64(cli_argv + ai * 8)); ai = ai + 1 }
         } else {
-            rt_scan_path(rt, "./tracks")
+            if load8(rt + 0xD00) != 0 { rt_scan_path(rt, rt + 0xD00) }
+            if kr_queue_count(st) == 0 { rt_scan_path(rt, "./tracks") }
         }
+    }
+    if cfg_vals[1] != 0 && kr_queue_count(st) > 1 {
+        kr_queue_toggle_shuffle(st, 12345)
     }
 
     u64 win_w = 1120; u64 win_h = 720
@@ -847,6 +1007,7 @@ fn main() {
     store64(ui + 0x00, st); store64(ui + 0x08, rscr); store64(ui + 0x10, xw)
     store64(ui + 0x18, fb); store64(ui + 0x20, win_w); store64(ui + 0x28, win_h)
     store64(ui + 0x30, kr_font_blob(16)); store64(ui + 0x38, kr_font_blob(24)); store64(ui + 0x40, kr_font_blob(32))
+    store64(ui + 0x810, rt + 0xB00)
     if get_target_os() == 2 { win_bind_ui(ui, fb_bytes) }
 
     if kr_queue_count(st) > 0 { rt_load_current_track(rt) }
@@ -911,6 +1072,21 @@ fn main() {
             if get_target_os() == 2 { win_toggle_fullscreen(xw) }
             else { kr_x11_toggle_fullscreen(xw) }
         }
+        if (flags & 512) != 0 {
+            u64 prev_qc = kr_queue_count(st)
+            u64 pbuf = rt + 0xA00
+            u64 picked = 0
+            if get_target_os() == 2 { picked = win_pick_mp3_file(xw, pbuf, 250) }
+            else { picked = rt_pick_mp3_linux(cli_envp, pbuf, 250) }
+            if picked != 0 {
+                rt_add_mp3_file(rt, pbuf)
+                rt_dir_of(pbuf, rt + 0xD00, 250)
+                rt_save_cfg(rt)
+                if prev_qc == 0 && kr_queue_count(st) > 0 { rt_load_current_track(rt) }
+            }
+        }
+        if (flags & 1024) != 0 { rt_save_cfg(rt) }
+        if (flags & 2048) != 0 { rt_ingest_dropped(rt) }
 
         store64(ui + 0x58, load64(rt + 0x08)); store64(ui + 0x60, load64(rt + 0xB0))
         if get_target_os() == 2 { win_taskbar_set_playing(load64(rt + 0x08)) }

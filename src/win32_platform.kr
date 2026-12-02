@@ -18,6 +18,7 @@ extern fn QueryPerformanceCounter(u64 out_cnt) -> u64
 extern fn QueryPerformanceFrequency(u64 out_freq) -> u64
 extern fn Sleep(u64 ms)
 extern fn GetCommandLineA() -> u64
+extern fn GetModuleFileNameA(u64 hmod, u64 buf, u64 sz) -> u64
 extern fn LoadLibraryA(u64 name) -> u64
 extern fn GetProcAddress(u64 mod, u64 name) -> u64
 
@@ -54,6 +55,12 @@ static u64 p_GetWindowRect     = 0
 static u64 p_SetWindowPos      = 0
 static u64 p_MonitorFromWindow = 0
 static u64 p_GetMonitorInfoA   = 0
+static u64 p_ScreenToClient    = 0
+
+// shell32.dll (drag-and-drop)
+static u64 p_DragAcceptFiles   = 0
+static u64 p_DragQueryFileA    = 0
+static u64 p_DragFinish        = 0
 
 // gdi32.dll
 static u64 p_StretchDIBits     = 0
@@ -87,6 +94,9 @@ static u64 p_FindNextFileA      = 0
 static u64 p_FindClose          = 0
 static u64 p_GetFileAttributesA = 0
 static u64 p_GetModuleHandleA   = 0
+
+// comdlg32.dll (native Windows file picker)
+static u64 p_GetOpenFileNameA   = 0
 
 // ---------------------------------------------------------------------------
 // Win64 Call Helpers (invoke dynamic Win32 APIs via W^X SysV->Win64 trampoline)
@@ -231,6 +241,14 @@ fn win_init_apis() -> i64 {
     p_SetWindowPos       = GetProcAddress(m_u32, "SetWindowPos")
     p_MonitorFromWindow  = GetProcAddress(m_u32, "MonitorFromWindow")
     p_GetMonitorInfoA    = GetProcAddress(m_u32, "GetMonitorInfoA")
+    p_ScreenToClient     = GetProcAddress(m_u32, "ScreenToClient")
+
+    u64 m_sh32 = LoadLibraryA("shell32.dll")
+    if m_sh32 != 0 {
+        p_DragAcceptFiles = GetProcAddress(m_sh32, "DragAcceptFiles")
+        p_DragQueryFileA  = GetProcAddress(m_sh32, "DragQueryFileA")
+        p_DragFinish      = GetProcAddress(m_sh32, "DragFinish")
+    }
 
     p_StretchDIBits     = GetProcAddress(m_g32, "StretchDIBits")
     p_CreateBitmap      = GetProcAddress(m_g32, "CreateBitmap")
@@ -260,6 +278,11 @@ fn win_init_apis() -> i64 {
     p_FindClose          = GetProcAddress(m_k32, "FindClose")
     p_GetFileAttributesA = GetProcAddress(m_k32, "GetFileAttributesA")
     p_GetModuleHandleA   = GetProcAddress(m_k32, "GetModuleHandleA")
+
+    u64 m_cdlg = LoadLibraryA("comdlg32.dll")
+    if m_cdlg != 0 {
+        p_GetOpenFileNameA = GetProcAddress(m_cdlg, "GetOpenFileNameA")
+    }
 
     u64[1] freq
     freq[0] = 0
@@ -548,6 +571,43 @@ fn kr_win_wndproc(u64 hwnd, u64 msg, u64 wp, u64 lp) -> u64 {
         win_push_ev(xw, 6, 1, mx, my)
         return 0
     }
+    // WM_MOUSEWHEEL = 0x020A
+    if msg == 0x020A {
+        i64 delta = (wp >> 16) & 0xFFFF
+        if (delta & 0x8000) != 0 { delta = delta | 0xFFFFFFFFFFFF0000 }
+        i64 sx = lp & 0xFFFF
+        i64 sy = (lp >> 16) & 0xFFFF
+        if (sx & 0x8000) != 0 { sx = sx | 0xFFFFFFFFFFFF0000 }
+        if (sy & 0x8000) != 0 { sy = sy | 0xFFFFFFFFFFFF0000 }
+        u64[1] pt
+        store32(pt + 0, sx & 0xFFFFFFFF)
+        store32(pt + 4, sy & 0xFFFFFFFF)
+        if p_ScreenToClient != 0 { w64_c2(p_ScreenToClient, hwnd, pt) }
+        i64 cx = load32(pt + 0); if (cx & 0x80000000) != 0 { cx = cx | 0xFFFFFFFF00000000 }
+        i64 cy = load32(pt + 4); if (cy & 0x80000000) != 0 { cy = cy | 0xFFFFFFFF00000000 }
+        if cx < 0 { cx = 0 }
+        if cy < 0 { cy = 0 }
+        u64 up = 0
+        if delta > 0 { up = 1 }
+        win_push_ev(xw, 7, up, cx, cy)
+        return 0
+    }
+    // WM_DROPFILES = 0x0233
+    if msg == 0x0233 && p_DragQueryFileA != 0 && p_DragFinish != 0 && xw != 0 {
+        u64 cnt = w64_c4(p_DragQueryFileA, wp, 0xFFFFFFFF, 0, 0) & 0xFFFFFFFF
+        if cnt > 16 { cnt = 16 }
+        u64 di = 0
+        while di < cnt {
+            u64 dst = xw + 0x1008 + di * 256
+            store8(dst, 0)
+            w64_c4(p_DragQueryFileA, wp, di, dst, 255)
+            di = di + 1
+        }
+        w64_c1(p_DragFinish, wp)
+        store64(xw + 0x1000, cnt)
+        if cnt > 0 { win_push_ev(xw, 8, cnt, 0, 0) }
+        return 0
+    }
     return w64_c4(p_DefWindowProcA, hwnd, msg, wp, lp)
 }
 
@@ -638,8 +698,43 @@ fn win_x11_open(u64 xw, u64 _disp, u64 _xauth, u64 w, u64 h) -> i64 {
     u64 hdc = w64_c1(p_GetDC, hwnd)
     store64(xw + 0x00, hwnd)
     store64(xw + 0x08, hdc)
+    store64(xw + 0x1000, 0)
+    if p_DragAcceptFiles != 0 { w64_c2(p_DragAcceptFiles, hwnd, 1) }
     win_taskbar_attach(hwnd)
     return 0
+}
+
+fn win_drop_count(u64 xw) -> u64 { return load64(xw + 0x1000) }
+fn win_drop_path(u64 xw, u64 idx) -> u64 { return xw + 0x1008 + idx * 256 }
+fn win_drop_clear(u64 xw) { store64(xw + 0x1000, 0) }
+
+fn win_get_cfg_path(u64 out_buf, u64 cap) -> u64 {
+    if cap < 32 { return 0 }
+    u64 n = GetModuleFileNameA(0, out_buf, cap - 16) & 0xFFFFFFFF
+    if n == 0 {
+        // Fallback: relative "spicyrift.cfg"
+        u64 s = "spicyrift.cfg"
+        u64 k = 0
+        while k < 14 { store8(out_buf + k, load8(s + k)); k = k + 1 }
+        return 13
+    }
+    i64 last_sep = 0 - 1
+    i64 i = n - 1
+    while i >= 0 {
+        u64 c = load8(out_buf + i)
+        if c == 92 || c == 47 { last_sep = i; break }
+        i = i - 1
+    }
+    u64 pos = 0
+    if last_sep >= 0 { pos = last_sep + 1 }
+    u64 fnm = "spicyrift.cfg"
+    u64 j = 0
+    while j < 13 && pos + j + 1 < cap {
+        store8(out_buf + pos + j, load8(fnm + j))
+        j = j + 1
+    }
+    store8(out_buf + pos + j, 0)
+    return pos + j
 }
 
 fn win_x11_poll_event(u64 xw, u64 ev) -> u64 {
@@ -742,6 +837,26 @@ fn win_toggle_fullscreen(u64 xw) {
         w64_call(p_SetWindowPos, sp, 7)
         store64(xw + 0x70, 0)
     }
+}
+
+fn win_pick_mp3_file(u64 xw, u64 out_path, u64 cap) -> u64 {
+    if p_GetOpenFileNameA == 0 || cap < 16 { return 0 }
+    store8(out_path, 0)
+    u64[20] ofn
+    u64 i = 0
+    while i < 20 { ofn[i] = 0; i = i + 1 }
+    u64 p = ofn
+    store32(p + 0,  152) // sizeof(OPENFILENAMEA) on x64
+    store64(p + 8,  load64(xw + 0x00)) // hwndOwner
+    store64(p + 24, "MP3 Audio (*.mp3)\x00*.mp3\x00All Files (*.*)\x00*.*\x00\x00")
+    store32(p + 44, 1)   // nFilterIndex
+    store64(p + 48, out_path)
+    store32(p + 56, cap) // nMaxFile
+    store64(p + 88, "Add MP3 Track")
+    store32(p + 96, 0x00081808) // OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+    u64 ok = w64_c1(p_GetOpenFileNameA, p) & 0xFFFFFFFF
+    if ok == 0 || load8(out_path) == 0 { return 0 }
+    return 1
 }
 
 fn win_x11_close(u64 xw) {

@@ -189,6 +189,18 @@ fn kr_queue_cur_slot(u64 st) -> u64 { return load64(st + 0x08) }
 @export
 fn kr_queue_is_shuffle(u64 st) -> u64 { return load64(st + 0x10) }
 
+fn kr_queue_is_repeat(u64 st) -> u64 { return load64(st + 0x38) }
+
+fn kr_queue_set_repeat(u64 st, u64 v) {
+    if v != 0 { store64(st + 0x38, 1) } else { store64(st + 0x38, 0) }
+}
+
+fn kr_queue_toggle_repeat(u64 st) -> u64 {
+    u64 v = 1 - load64(st + 0x38)
+    store64(st + 0x38, v)
+    return v
+}
+
 @export
 fn kr_queue_slot_track(u64 st, u64 slot) -> u64 {
     if slot >= load64(st + 0x00) { return 0 }
