@@ -2,6 +2,7 @@
 spicy_player
 spicy_player.exe
 spicy_player.krbo
+*.apk
 build/
 dist/
 *.o

@@ -1,0 +1,1344 @@
+// src/main_android_apk.kr -- Pure-KernRift SpicyRift Android NativeActivity APK
+//
+// Zero Java, zero Gradle, zero NDK, zero C compiler:
+//   - Reuses player_core.kr, mp3_decoder.kr, fb_renderer.kr, app_ui.kr UNMODIFIED
+//   - Proper ALooper + AInputQueue_attachLooper touch dispatch (DOWN/MOVE/UP -> click, drag scrub, volume)
+//   - Aspect-ratio-matched ANativeWindow RGBA_8888 canvas with top/bottom safe-area insets
+//   - Dedicated real-time audio pthread driving AAudio PCM_I16 stereo + live volume scaling + RMS
+//   - Scans externalDataPath + internalDataPath + /sdcard/Music + /sdcard/Download for .mp3 + .lrc
+
+import "player_core.kr"
+import "mp3_decoder.kr"
+import "fb_renderer.kr"
+import "app_ui.kr"
+import "media_extras.kr"
+import "whisper_sync.kr"
+import "android_mediandk.kr"
+
+// ---- Public Android NDK & Bionic libc externs (resolved via .got + GLOB_DAT) ----
+extern fn __android_log_write(u64 prio, u64 tag, u64 text) -> u64
+extern fn ANativeActivity_setWindowFlags(u64 activity, u64 add_flags, u64 remove_flags)
+extern fn ANativeWindow_setBuffersGeometry(u64 window, u64 width, u64 height, u64 format) -> u64
+extern fn ANativeWindow_lock(u64 window, u64 out_buffer, u64 dirty_bounds) -> u64
+extern fn ANativeWindow_unlockAndPost(u64 window) -> u64
+extern fn ANativeWindow_getWidth(u64 window) -> u64
+extern fn ANativeWindow_getHeight(u64 window) -> u64
+extern fn AInputQueue_attachLooper(u64 queue, u64 looper, u64 ident, u64 callback, u64 data)
+extern fn AInputQueue_detachLooper(u64 queue)
+extern fn AInputQueue_getEvent(u64 queue, u64 out_event_ptr) -> i64
+extern fn AInputQueue_preDispatchEvent(u64 queue, u64 event) -> i64
+extern fn AInputQueue_finishEvent(u64 queue, u64 event, u64 handled)
+extern fn AInputEvent_getType(u64 event) -> u64
+extern fn AMotionEvent_getAction(u64 event) -> u64
+extern fn AMotionEvent_getX(u64 event, u64 ptr_idx) -> f32
+extern fn AMotionEvent_getY(u64 event, u64 ptr_idx) -> f32
+extern fn ALooper_prepare(u64 opts) -> u64
+extern fn ALooper_pollOnce(i64 timeout_ms, u64 out_fd, u64 out_events, u64 out_data) -> i64
+extern fn dlopen(u64 filename, u64 flags) -> u64
+extern fn dlsym(u64 handle, u64 symbol) -> u64
+
+extern fn malloc(u64 sz) -> u64
+extern fn free(u64 ptr)
+extern fn mmap(u64 addr, u64 len, u64 prot, u64 flags, i64 fd, u64 off) -> i64
+extern fn munmap(u64 addr, u64 len) -> i64
+extern fn open(u64 path, u64 flags, u64 mode) -> i64
+extern fn read(i64 fd, u64 buf, u64 count) -> i64
+extern fn write(i64 fd, u64 buf, u64 count) -> i64
+extern fn close(i64 fd) -> i64
+extern fn lseek(i64 fd, i64 off, u64 whence) -> i64
+extern fn opendir(u64 path) -> u64
+extern fn readdir(u64 dirp) -> u64
+extern fn closedir(u64 dirp) -> i64
+extern fn clock_gettime(u64 clk_id, u64 ts) -> i64
+extern fn usleep(u64 usec) -> i64
+extern fn pthread_create(u64 tid_out, u64 attr, u64 start_fn, u64 arg) -> i64
+
+// ---- Shared NativeActivity State ----
+static u64 g_activity     = 0
+static u64 g_fullscreen   = 0
+static u64 g_window       = 0
+static u64 g_win_gen      = 0
+static u64 g_pending_iq   = 0
+static u64 g_attached_iq  = 0
+static u64 g_looper       = 0
+static u64 g_running      = 0
+static u64 g_paused_bg    = 0
+static u64 g_ext_dir      = 0
+static u64 g_int_dir      = 0
+
+// Canvas geometry (logical UI + safe-area insets + physical touch dimensions)
+static u64 g_ui_w         = 720
+static u64 g_ui_h         = 1136
+static u64 g_pad_top      = 72
+static u64 g_pad_bot      = 72
+static u64 g_buf_w        = 720
+static u64 g_buf_h        = 1280
+static u64 g_phys_w       = 720
+static u64 g_phys_h       = 1280
+
+// Shared playback state between render thread and dedicated audio thread
+static u64 g_rt           = 0
+static u64 g_playing      = 0
+static u64 g_volume       = 85
+static u64 g_pos_ms       = 0
+static u64 g_dur_ms       = 0
+static u64 g_rms_q8       = 0
+static u64 g_track_ended  = 0
+static u64 g_seek_req     = 0
+static u64 g_seek_ms      = 0
+static u64 g_reload_req     = 0
+static u64 g_lrc_reload     = 0
+static u64 g_use_mdk        = 0
+static u64 g_whisper_active = 0
+static u64 g_touch_logged   = 0
+
+// ---- Pure-KernRift In-App File Browser state (for + ADD TRACK on Android, zero Java) ----
+static u64 g_br_open      = 0
+static u64 g_br_dir       = 0   // 512-byte current directory path
+static u64 g_br_names     = 0   // 64 * 256-byte display names
+static u64 g_br_paths     = 0   // 64 * 512-byte full paths
+static u64 g_br_isdir     = 0   // 64 * 8-byte flags (1=dir, 0=mp3)
+static u64 g_br_count     = 0
+static u64 g_br_scroll    = 0
+static u64 g_br_ui        = 0
+
+// ---- Lazy AAudio state (libaaudio.so, API 26+) ----
+static u64 g_aaudio_lib   = 0
+static u64 g_aa_stream    = 0
+static u64 g_aa_rate      = 0
+static u64 g_aa_create    = 0
+static u64 g_aa_set_fmt   = 0
+static u64 g_aa_set_rate  = 0
+static u64 g_aa_set_ch    = 0
+static u64 g_aa_open      = 0
+static u64 g_aa_del_bld   = 0
+static u64 g_aa_start     = 0
+static u64 g_aa_write     = 0
+static u64 g_aa_close     = 0
+
+fn sp_log(u64 msg) {
+    __android_log_write(4, "SpicyRift", msg)
+}
+
+fn sp_alloc_zero(u64 sz) -> u64 {
+    u64 p = malloc(sz)
+    if p == 0 { return 0 }
+    u64 i = 0
+    while i + 8 <= sz { store64(p + i, 0); i = i + 8 }
+    while i < sz { store8(p + i, 0); i = i + 1 }
+    return p
+}
+
+fn sp_now_ms(u64 ts) -> u64 {
+    clock_gettime(1, ts)
+    return load64(ts + 0) * 1000 + load64(ts + 8) / 1000000
+}
+
+fn sp_strlen(u64 s) -> u64 {
+    if s == 0 { return 0 }
+    u64 n = 0
+    while n < 4096 {
+        if load8(s + n) == 0 { break }
+        n = n + 1
+    }
+    return n
+}
+
+fn sp_tolower(u64 c) -> u64 {
+    if c >= 65 && c <= 90 { return c + 32 }
+    return c
+}
+
+fn sp_str_gt(u64 a, u64 b) -> u64 {
+    u64 i = 0
+    while i < 512 {
+        u64 ca = sp_tolower(load8(a + i))
+        u64 cb = sp_tolower(load8(b + i))
+        if ca > cb { return 1 }
+        if ca < cb { return 0 }
+        if ca == 0 { return 0 }
+        i = i + 1
+    }
+    return 0
+}
+
+fn sp_ext_eq3(u64 s, u64 n, u64 c0, u64 c1, u64 c2) -> u64 {
+    if n < 4 || load8(s + n - 4) != 46 { return 0 }
+    if sp_tolower(load8(s + n - 3)) != c0 { return 0 }
+    if sp_tolower(load8(s + n - 2)) != c1 { return 0 }
+    if sp_tolower(load8(s + n - 1)) != c2 { return 0 }
+    return 1
+}
+
+fn sp_ext_eq4(u64 s, u64 n, u64 c0, u64 c1, u64 c2, u64 c3) -> u64 {
+    if n < 5 || load8(s + n - 5) != 46 { return 0 }
+    if sp_tolower(load8(s + n - 4)) != c0 { return 0 }
+    if sp_tolower(load8(s + n - 3)) != c1 { return 0 }
+    if sp_tolower(load8(s + n - 2)) != c2 { return 0 }
+    if sp_tolower(load8(s + n - 1)) != c3 { return 0 }
+    return 1
+}
+
+fn sp_has_ext_mp3(u64 s) -> u64 {
+    u64 n = sp_strlen(s)
+    if sp_ext_eq3(s, n, 109, 112, 51) != 0 { return 1 }        // .mp3
+    if sp_ext_eq3(s, n, 109, 52,  97) != 0 { return 1 }        // .m4a
+    if sp_ext_eq3(s, n, 97,  97,  99) != 0 { return 1 }        // .aac
+    if sp_ext_eq3(s, n, 111, 103, 103) != 0 { return 1 }       // .ogg
+    if sp_ext_eq3(s, n, 119, 97,  118) != 0 { return 1 }       // .wav
+    if sp_ext_eq4(s, n, 102, 108, 97, 99) != 0 { return 1 }    // .flac
+    if sp_ext_eq4(s, n, 111, 112, 117, 115) != 0 { return 1 }  // .opus
+    return 0
+}
+
+fn sp_strcpy(u64 dst, u64 src, u64 cap) -> u64 {
+    u64 i = 0
+    while i + 1 < cap {
+        u64 c = load8(src + i)
+        store8(dst + i, c)
+        if c == 0 { return i }
+        i = i + 1
+    }
+    store8(dst + i, 0)
+    return i
+}
+
+fn sp_strcat(u64 dst, u64 off, u64 src, u64 cap) -> u64 {
+    u64 i = 0
+    while off + i + 1 < cap {
+        u64 c = load8(src + i)
+        store8(dst + off + i, c)
+        if c == 0 { return off + i }
+        i = i + 1
+    }
+    store8(dst + off + i, 0)
+    return off + i
+}
+
+fn sp_isqrt(u64 n) -> u64 {
+    if n < 2 { return n }
+    u64 x = n
+    u64 y = (x + 1) >> 1
+    while y < x { x = y; y = (x + n / x) >> 1 }
+    return x
+}
+
+fn sp_read_all(i64 fd, u64 buf, u64 sz) -> u64 {
+    u64 got = 0
+    while got < sz {
+        i64 n = read(fd, buf + got, sz - got)
+        if n <= 0 { break }
+        got = got + n
+    }
+    return got
+}
+
+// ---- Host callbacks required by whisper_sync.kr (portable Bionic libc) ----
+
+fn rt_mmap(u64 sz) -> u64 {
+    i64 p = mmap(0, sz, 3, 0x22, 0 - 1, 0) // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS
+    if p < 0 { return 0 }
+    return p
+}
+
+fn rt_munmap(u64 p, u64 sz) {
+    if p != 0 && sz > 0 { munmap(p, sz) }
+}
+
+fn rt_map_readonly_file(u64 path, u64 out_sz) -> u64 {
+    store64(out_sz, 0)
+    i64 fd = open(path, 0, 0)
+    if fd < 0 { return 0 }
+    i64 sz_i = lseek(fd, 0, 2)
+    if sz_i <= 0 { close(fd); return 0 }
+    u64 sz = sz_i
+    i64 p = mmap(0, sz, 1, 2, fd, 0) // PROT_READ, MAP_PRIVATE
+    close(fd)
+    if p < 0 { return 0 }
+    store64(out_sz, sz)
+    return p
+}
+
+fn rt_read_whole_file(u64 path, u64 out_sz) -> u64 {
+    store64(out_sz, 0)
+    i64 fd = open(path, 0, 0)
+    if fd < 0 { return 0 }
+    i64 sz_i = lseek(fd, 0, 2)
+    lseek(fd, 0, 0)
+    if sz_i <= 0 || sz_i > 128 * 1024 * 1024 { close(fd); return 0 }
+    u64 sz = sz_i
+    u64 buf = rt_mmap(sz + 16)
+    if buf == 0 { close(fd); return 0 }
+    u64 got = sp_read_all(fd, buf, sz)
+    close(fd)
+    store8(buf + got, 0)
+    store64(out_sz, got)
+    return buf
+}
+
+fn rt_write_whole_file(u64 path, u64 buf, u64 len) -> i64 {
+    // O_WRONLY|O_CREAT|O_TRUNC = 0x241 (Linux/Android)
+    i64 fd = open(path, 0x241, 0x1A4)
+    if fd < 0 { return 0 - 1 }
+    u64 sent = 0
+    while sent < len {
+        i64 n = write(fd, buf + sent, len - sent)
+        if n <= 0 { close(fd); return 0 - 1 }
+        sent = sent + n
+    }
+    close(fd)
+    return 0
+}
+
+fn rt_mp3_bitrate(u64 idx) -> u64 { return sp_mp3_br(idx) }
+fn rt_mp3_srate(u64 idx) -> u64   { return sp_mp3_sr(idx) }
+
+fn sp_str_eq(u64 a, u64 b) -> u64 {
+    u64 i = 0
+    while i < 512 {
+        u64 ca = load8(a + i)
+        u64 cb = load8(b + i)
+        if ca != cb { return 0 }
+        if ca == 0 { return 1 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn sp_queue_has_path(u64 st, u64 path) -> u64 {
+    u64 qc = kr_queue_count(st)
+    u64 i = 0
+    while i < qc {
+        if sp_str_eq(kr_queue_path(st, i), path) != 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// ---- Lazy AAudio helper ----
+
+fn sp_aaudio_ensure(u64 rate) {
+    if g_aa_stream != 0 && g_aa_rate == rate { return }
+    if g_aa_stream != 0 && g_aa_close != 0 {
+        call_ptr(g_aa_close, g_aa_stream)
+        g_aa_stream = 0
+    }
+    if g_aaudio_lib == 0 {
+        g_aaudio_lib = dlopen("libaaudio.so", 1)
+        if g_aaudio_lib == 0 { return }
+        g_aa_create   = dlsym(g_aaudio_lib, "AAudio_createStreamBuilder")
+        g_aa_set_fmt  = dlsym(g_aaudio_lib, "AAudioStreamBuilder_setFormat")
+        g_aa_set_rate = dlsym(g_aaudio_lib, "AAudioStreamBuilder_setSampleRate")
+        g_aa_set_ch   = dlsym(g_aaudio_lib, "AAudioStreamBuilder_setChannelCount")
+        g_aa_open     = dlsym(g_aaudio_lib, "AAudioStreamBuilder_openStream")
+        g_aa_del_bld  = dlsym(g_aaudio_lib, "AAudioStreamBuilder_delete")
+        g_aa_start    = dlsym(g_aaudio_lib, "AAudioStream_requestStart")
+        g_aa_write    = dlsym(g_aaudio_lib, "AAudioStream_write")
+        g_aa_close    = dlsym(g_aaudio_lib, "AAudioStream_close")
+    }
+    if g_aa_create == 0 || g_aa_open == 0 { return }
+    u64[1] bld_box
+    store64(bld_box, 0)
+    if call_ptr(g_aa_create, bld_box) != 0 { return }
+    u64 bld = load64(bld_box)
+    if bld == 0 { return }
+    call_ptr(g_aa_set_fmt,  bld, 1)    // AAUDIO_FORMAT_PCM_I16
+    call_ptr(g_aa_set_rate, bld, rate)
+    call_ptr(g_aa_set_ch,   bld, 2)    // stereo
+    u64[1] st_box
+    store64(st_box, 0)
+    u64 rc = call_ptr(g_aa_open, bld, st_box)
+    call_ptr(g_aa_del_bld, bld)
+    if rc != 0 { return }
+    g_aa_stream = load64(st_box)
+    g_aa_rate   = rate
+    if g_aa_stream != 0 {
+        call_ptr(g_aa_start, g_aa_stream)
+        sp_log("AAudio PCM_I16 stereo stream started!")
+    }
+}
+
+// ---- ALooper + AInputQueue Touchscreen Adapter (satisfies app_ui.kr kr_x11_poll_event) ----
+
+fn sp_sync_input_queue() {
+    if g_looper == 0 {
+        g_looper = ALooper_prepare(1) // ALOOPER_PREPARE_ALLOW_NON_CALLBACKS
+    }
+    u64 want = g_pending_iq
+    if want != g_attached_iq {
+        if g_attached_iq != 0 {
+            AInputQueue_detachLooper(g_attached_iq)
+            g_attached_iq = 0
+        }
+        if want != 0 && g_looper != 0 {
+            AInputQueue_attachLooper(want, g_looper, 1, 0, 0)
+            g_attached_iq = want
+            sp_log("AInputQueue attached to render thread ALooper!")
+        }
+    }
+    if g_looper != 0 {
+        ALooper_pollOnce(0, 0, 0, 0)
+    }
+}
+
+fn kr_x11_poll_event(u64 xw, u64 out_ev) -> u64 {
+    store64(out_ev + 0, 0)
+    if g_running == 0 {
+        store64(out_ev + 0, 4)
+        return 4
+    }
+    sp_sync_input_queue()
+    u64 iq = g_attached_iq
+    if iq == 0 { return 0 }
+
+    u64[1] ev_box
+    while AInputQueue_getEvent(iq, ev_box) >= 0 {
+        u64 ev = load64(ev_box)
+        if ev == 0 { break }
+        if AInputQueue_preDispatchEvent(iq, ev) != 0 { continue }
+        u64 etype = AInputEvent_getType(ev)
+        if etype == 2 { // AINPUT_EVENT_TYPE_MOTION
+            u64 act = AMotionEvent_getAction(ev) & 0xFF
+            f32 fx = AMotionEvent_getX(ev, 0)
+            f32 fy = AMotionEvent_getY(ev, 0)
+            i64 px_i = f32_to_int(fx)
+            i64 py_i = f32_to_int(fy)
+            if px_i < 0 { px_i = 0 }
+            if py_i < 0 { py_i = 0 }
+            u64 px = px_i
+            u64 py = py_i
+
+            u64 pw = g_phys_w
+            u64 ph = g_phys_h
+            if pw == 0 { pw = g_buf_w }
+            if ph == 0 { ph = g_buf_h }
+
+            // Map physical display coords -> buffer coords -> logical UI coords (minus top safe-area inset)
+            u64 bx = (px * g_buf_w) / pw
+            u64 by = (py * g_buf_h) / ph
+            u64 ly = 0
+            if by > g_pad_top { ly = by - g_pad_top }
+            if ly >= g_ui_h { ly = g_ui_h - 1 }
+            if bx >= g_ui_w { bx = g_ui_w - 1 }
+
+            AInputQueue_finishEvent(iq, ev, 1)
+
+            // When in-app File Browser overlay is open, route ACTION_DOWN directly to it
+            if g_br_open != 0 {
+                if act == 0 { sp_browser_tap(bx, ly) }
+                return 0
+            }
+
+            if act == 0 { // ACTION_DOWN -> Left ButtonPress (et=2)
+                if g_touch_logged == 0 {
+                    g_touch_logged = 1
+                    sp_log("First touchscreen ACTION_DOWN received!")
+                }
+                store64(out_ev + 0, 2)
+                store64(out_ev + 8, 1)
+                store64(out_ev + 16, bx)
+                store64(out_ev + 24, ly)
+                return 2
+            } else if act == 2 { // ACTION_MOVE -> MouseMove drag (et=6)
+                store64(out_ev + 0, 6)
+                store64(out_ev + 8, 1)
+                store64(out_ev + 16, bx)
+                store64(out_ev + 24, ly)
+                return 6
+            } else if act == 1 || act == 3 { // ACTION_UP / ACTION_CANCEL -> ButtonRelease (et=5)
+                store64(out_ev + 0, 5)
+                store64(out_ev + 8, 1)
+                store64(out_ev + 16, bx)
+                store64(out_ev + 24, ly)
+                return 5
+            }
+            continue
+        }
+        AInputQueue_finishEvent(iq, ev, 0)
+    }
+    return 0
+}
+
+// ---- MP3 Indexer & Track Loader ----
+
+fn sp_mp3_br(u64 idx) -> u64 {
+    if idx == 1  { return 32 }  if idx == 2  { return 40 }  if idx == 3  { return 48 }
+    if idx == 4  { return 56 }  if idx == 5  { return 64 }  if idx == 6  { return 80 }
+    if idx == 7  { return 96 }  if idx == 8  { return 112 } if idx == 9  { return 128 }
+    if idx == 10 { return 160 } if idx == 11 { return 192 } if idx == 12 { return 224 }
+    if idx == 13 { return 256 } if idx == 14 { return 320 }
+    return 0
+}
+
+fn sp_mp3_sr(u64 idx) -> u64 {
+    if idx == 0 { return 44100 }
+    if idx == 1 { return 48000 }
+    if idx == 2 { return 32000 }
+    return 0
+}
+
+// Check magic bytes to reject non-MP3 containers misnamed .mp3 (MP4/M4A ftyp, OggS, WebM, RIFF)
+fn sp_is_real_mp3_file(u64 path) -> u64 {
+    i64 fd = open(path, 0, 0)
+    if fd < 0 { return 0 }
+    u8[12] hdr
+    i64 got = read(fd, hdr, 12)
+    close(fd)
+    if got < 12 { return 0 }
+    // Reject ISO BMFF / MP4 / M4A / DASH ("ftyp" at offset 4)
+    if load8(hdr + 4) == 102 && load8(hdr + 5) == 116 && load8(hdr + 6) == 121 && load8(hdr + 7) == 112 { return 0 }
+    // Reject OggS ("OggS" at offset 0)
+    if load8(hdr + 0) == 79 && load8(hdr + 1) == 103 && load8(hdr + 2) == 103 && load8(hdr + 3) == 83 { return 0 }
+    // Reject Matroska / WebM (0x1A 0x45 0xDF 0xA3)
+    if load8(hdr + 0) == 0x1A && load8(hdr + 1) == 0x45 && load8(hdr + 2) == 0xDF && load8(hdr + 3) == 0xA3 { return 0 }
+    // Reject RIFF/WAV
+    if load8(hdr + 0) == 82 && load8(hdr + 1) == 73 && load8(hdr + 2) == 70 && load8(hdr + 3) == 70 { return 0 }
+    return 1
+}
+
+fn sp_add_mp3(u64 rt, u64 full_path) {
+    u64 st = load64(rt + 0x00)
+    if sp_queue_has_path(st, full_path) != 0 { return }
+    u64 lrc = rt + 0x200
+    u64 ttl = rt + 0x380
+    u64 n = sp_strcpy(lrc, full_path, 360)
+    if n >= 4 {
+        store8(lrc + n - 3, 108); store8(lrc + n - 2, 114); store8(lrc + n - 1, 99)
+    }
+    i64 lfd = open(lrc, 0, 0)
+    u64 lrc_ptr = 0
+    if lfd >= 0 { close(lfd); lrc_ptr = lrc }
+
+    u64 slash = 0
+    u64 i = 0
+    while i < n {
+        if load8(full_path + i) == 47 { slash = i + 1 }
+        i = i + 1
+    }
+    u64 tn = 0
+    i = slash
+    while i + 4 < n && tn < 120 {
+        u64 c = load8(full_path + i)
+        if c == 95 { c = 32 }
+        store8(ttl + tn, c)
+        tn = tn + 1
+        i = i + 1
+    }
+    store8(ttl + tn, 0)
+    kr_queue_add(st, ttl, full_path, lrc_ptr, 0)
+}
+
+fn sp_scan_dir(u64 rt, u64 dir) {
+    if dir == 0 { return }
+    u64 dp = opendir(dir)
+    if dp == 0 { return }
+    u64 pool = sp_alloc_zero(128 * 512)
+    u64 ptrs = sp_alloc_zero(1024)
+    u64 count = 0
+    while count < 128 {
+        u64 ent = readdir(dp)
+        if ent == 0 { break }
+        u64 dname = ent + 19
+        if sp_has_ext_mp3(dname) != 0 {
+            u64 dst = pool + count * 512
+            u64 p = sp_strcpy(dst, dir, 500)
+            p = sp_strcat(dst, p, "/", 505)
+            sp_strcat(dst, p, dname, 510)
+            store64(ptrs + count * 8, dst)
+            count = count + 1
+        }
+    }
+    closedir(dp)
+
+    u64 i = 0
+    while i < count {
+        u64 j = 0
+        while j + 1 < count - i {
+            u64 pa = load64(ptrs + j * 8)
+            u64 pb = load64(ptrs + (j + 1) * 8)
+            if sp_str_gt(pa, pb) != 0 {
+                store64(ptrs + j * 8, pb)
+                store64(ptrs + (j + 1) * 8, pa)
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < count { sp_add_mp3(rt, load64(ptrs + i * 8)); i = i + 1 }
+    free(pool); free(ptrs)
+}
+
+fn sp_load_track(u64 rt) {
+    u64 st = load64(rt + 0x00)
+    if kr_queue_count(st) == 0 { return }
+    u64 tid = kr_queue_slot_track(st, kr_queue_cur_slot(st))
+    u64 mp3 = kr_queue_path(st, tid)
+    u64 lrc = kr_queue_lrc_path(st, tid)
+
+    mdk_close()
+    g_use_mdk = 0
+    u64 dur = 0
+    u64 rate = 44100
+
+    if sp_is_real_mp3_file(mp3) != 0 {
+        i64 fd = open(mp3, 0, 0)
+        if fd < 0 { return }
+        i64 sz_i = lseek(fd, 0, 2)
+        lseek(fd, 0, 0)
+        if sz_i <= 16 || sz_i > 64 * 1024 * 1024 { close(fd); return }
+        u64 sz = sz_i
+        u64 buf = malloc(sz)
+        if buf == 0 { close(fd); return }
+        sp_read_all(fd, buf, sz)
+        close(fd)
+
+        u64 offs = load64(rt + 0x48)
+        u64 off = 0
+        if sz >= 10 && load8(buf) == 73 && load8(buf + 1) == 68 && load8(buf + 2) == 51 {
+            off = 10 + ((load8(buf + 6) & 0x7F) << 21) + ((load8(buf + 7) & 0x7F) << 14) +
+                  ((load8(buf + 8) & 0x7F) << 7) + (load8(buf + 9) & 0x7F)
+        }
+        u64 n = 0
+        while off + 4 <= sz && n < 65536 {
+            if load8(buf + off) == 0xFF && (load8(buf + off + 1) & 0xE0) == 0xE0 {
+                u64 b1 = load8(buf + off + 1)
+                u64 b2 = load8(buf + off + 2)
+                u64 br = sp_mp3_br((b2 >> 4) & 15)
+                u64 sr = sp_mp3_sr((b2 >> 2) & 3)
+                u64 pad = (b2 >> 1) & 1
+                if ((b1 >> 3) & 3) == 3 && ((b1 >> 1) & 3) == 1 && br > 0 && sr > 0 {
+                    u64 fbytes = (144000 * br) / sr + pad
+                    if off + fbytes <= sz {
+                        if n == 0 { rate = sr }
+                        store32(offs + n * 4, off)
+                        n = n + 1
+                        off = off + fbytes
+                        continue
+                    }
+                }
+            }
+            off = off + 1
+        }
+        if n >= 40 {
+            u64 old = load64(rt + 0x38)
+            if old != 0 { free(old) }
+            store64(rt + 0x38, buf)
+            store64(rt + 0x40, sz)
+            store64(rt + 0x50, n)
+            store64(rt + 0x58, 0)
+            store64(rt + 0x60, rate)
+            dur = (n * 1152 * 1000) / rate
+            store64(rt + 0x68, dur)
+            kr_mp3_init(load64(rt + 0x20))
+        } else {
+            free(buf)
+            g_use_mdk = 1
+        }
+    } else {
+        g_use_mdk = 1
+    }
+
+    if g_use_mdk != 0 {
+        u64[3] minfo
+        if mdk_open(mp3, minfo) == 0 {
+            g_use_mdk = 0
+            sp_log("AMediaCodec failed to open audio file")
+            return
+        }
+        rate = load64(minfo + 0)
+        dur  = load64(minfo + 16)
+        store64(rt + 0x50, 1)
+        store64(rt + 0x60, rate)
+        store64(rt + 0x68, dur)
+        sp_log("Opened audio via Android AMediaCodec (M4A/AAC/OPUS/FLAC)!")
+    }
+
+    g_dur_ms  = dur
+    g_pos_ms  = 0
+    g_playing = 1
+    sp_aaudio_ensure(rate)
+
+    kr_lyrics_clear(st)
+    if lrc != 0 && load8(lrc) != 0 {
+        i64 lfd = open(lrc, 0, 0)
+        if lfd >= 0 {
+            i64 lsz = lseek(lfd, 0, 2)
+            lseek(lfd, 0, 0)
+            if lsz > 0 && lsz < 512 * 1024 {
+                u64 lbuf = malloc(lsz + 1)
+                if lbuf != 0 {
+                    u64 lg = sp_read_all(lfd, lbuf, lsz)
+                    store8(lbuf + lg, 0)
+                    kr_lyrics_parse(st, lbuf, lg, dur)
+                    free(lbuf)
+                }
+            }
+            close(lfd)
+        }
+    }
+}
+
+// ---- Dedicated Real-Time Audio + MP3 Decode Thread (zero render stalls!) ----
+
+fn spicy_audio_thread(u64 arg) -> u64 {
+    sp_log("Dedicated MP3+AAudio thread started")
+    u64 pcm = sp_alloc_zero(8192)
+    while g_running != 0 {
+        u64 rt = g_rt
+        if rt == 0 { usleep(10000); continue }
+
+        if g_reload_req != 0 {
+            g_reload_req = 0
+            sp_load_track(rt)
+        }
+        if g_seek_req != 0 {
+            g_seek_req = 0
+            u64 sm = g_seek_ms
+            if g_use_mdk != 0 {
+                mdk_seek(sm)
+                g_pos_ms = sm
+            } else {
+                u64 rate = load64(rt + 0x60)
+                if rate > 0 {
+                    u64 fr = ((sm * rate) / 1000) / 1152
+                    u64 nfr = load64(rt + 0x50)
+                    if fr > nfr { fr = nfr }
+                    store64(rt + 0x58, fr)
+                    g_pos_ms = sm
+                    kr_mp3_init(load64(rt + 0x20))
+                }
+            }
+        }
+
+        if g_playing == 0 || g_paused_bg != 0 || load64(rt + 0x50) == 0 {
+            g_rms_q8 = (g_rms_q8 * 210) >> 8
+            kr_vis_decay(rt + 0xB00)
+            usleep(16000)
+            continue
+        }
+
+        u64 rate = load64(rt + 0x60)
+        if rate == 0 { rate = 44100 }
+        u64 got = 0
+
+        if g_use_mdk != 0 {
+            u64[1] pts_box
+            u64[1] eof_box
+            store64(pts_box, g_pos_ms)
+            got = mdk_decode_pcm(pcm, 2048, pts_box, eof_box)
+            g_pos_ms = load64(pts_box)
+            if load64(eof_box) != 0 && got == 0 {
+                g_track_ended = 1
+                mdk_seek(0)
+                g_pos_ms = 0
+                usleep(16000)
+                continue
+            }
+            if got == 0 { usleep(2000); continue }
+        } else {
+            u64 cur_fr = load64(rt + 0x58)
+            u64 nfr    = load64(rt + 0x50)
+            if cur_fr >= nfr {
+                g_track_ended = 1
+                store64(rt + 0x58, 0)
+                g_pos_ms = 0
+                usleep(16000)
+                continue
+            }
+            u64 raw    = load64(rt + 0x38)
+            u64 rlen   = load64(rt + 0x40)
+            u64 offs   = load64(rt + 0x48)
+            u64 mp3dec = load64(rt + 0x20)
+            u64 off    = load32(offs + cur_fr * 4)
+            store64(pcm + 4608, 0)
+            got = kr_mp3_decode_frame(mp3dec, raw + off, rlen - off, pcm, pcm + 4608)
+            cur_fr = cur_fr + 1
+            store64(rt + 0x58, cur_fr)
+            g_pos_ms = (cur_fr * 1152 * 1000) / rate
+        }
+
+        if got > 0 {
+            u64 vol = g_volume
+            u64 sum_sq = 0
+            u64 ns = got * 2
+            u64 k = 0
+            while k < ns {
+                u64 raw16 = load16(pcm + k * 2)
+                i64 s = raw16
+                if (raw16 & 0x8000) != 0 { s = raw16 | 0xFFFFFFFFFFFF0000 }
+                // Apply volume scaling (0..100)
+                i64 sv = (s * vol) / 100
+                store16(pcm + k * 2, sv & 0xFFFF)
+                if sv < 0 { sv = 0 - sv }
+                u64 sc = sv >> 7
+                sum_sq = sum_sq + sc * sc
+                k = k + 1
+            }
+            u64 r = sp_isqrt(sum_sq / ns)
+            if r > 255 { r = 255 }
+            g_rms_q8 = (g_rms_q8 * 166 + r * 90) >> 8
+            kr_vis_update(rt + 0xB00, pcm, got)
+
+            if g_aa_stream != 0 && g_aa_write != 0 {
+                // Blocks cleanly at hardware DAC cadence (zero drift, zero underruns!)
+                call_ptr(g_aa_write, g_aa_stream, pcm, got, 100000000)
+            } else {
+                // Android 5.x fallback: pace at real-time frame duration
+                usleep((got * 1000000) / rate)
+            }
+        }
+    }
+    if g_aa_stream != 0 && g_aa_close != 0 {
+        call_ptr(g_aa_close, g_aa_stream)
+        g_aa_stream = 0
+    }
+    mdk_close()
+    free(pcm)
+    return 0
+}
+
+// ---- Background Pure-KernRift Whisper tiny.en Forced Aligner Thread ----
+
+fn spicy_whisper_thread(u64 arg) -> u64 {
+    u64 rt = g_rt
+    if rt == 0 { return 0 }
+    u64 st = load64(rt + 0x00)
+    u64 qc = kr_queue_count(st)
+    if qc == 0 { return 0 }
+    u64 scratch = sp_alloc_zero(4096)
+    if scratch == 0 { return 0 }
+    u64 stem = scratch
+    u64 lrc  = scratch + 512
+    u64 txt  = scratch + 1024
+
+    u64 tid = 0
+    while tid < qc && g_running != 0 {
+        u64 mp3 = kr_queue_path(st, tid)
+        u64 slen = sp_strcpy(stem, mp3, 245)
+        u64 d = slen
+        while d > 0 {
+            d = d - 1
+            if load8(stem + d) == 46 { store8(stem + d, 0); slen = d; break }
+        }
+        sp_strcpy(lrc, stem, 250)
+        sp_strcat(lrc, slen, ".lrc", 255)
+        sp_strcpy(txt, stem, 250)
+        sp_strcat(txt, slen, ".txt", 255)
+
+        // If .lrc is missing AND .txt exists -> run pure-KernRift Whisper tiny.en forced aligner!
+        i64 lfd = open(lrc, 0, 0)
+        if lfd >= 0 {
+            close(lfd)
+        } else {
+            i64 tfd = open(txt, 0, 0)
+            if tfd >= 0 {
+                close(tfd)
+                g_whisper_active = 1
+                sp_log("Whisper tiny.en syncing .txt lyrics -> .lrc on ARM64...")
+                i64 wrc = kr_whisper_sync_track(mp3, txt, lrc)
+                g_whisper_active = 0
+                if wrc == 0 {
+                    sp_strcpy(st + 0x11A00 + tid * 256, lrc, 256)
+                    g_lrc_reload = tid + 1
+                    sp_log("Whisper tiny.en sync COMPLETE! Enhanced .lrc written!")
+                } else {
+                    sp_log("Whisper tiny.en model not found or sync failed (push models/whisper-tiny.en/ to app files/)")
+                }
+            }
+        }
+        tid = tid + 1
+    }
+    free(scratch)
+    return 0
+}
+
+fn sp_rescan_all(u64 rt) {
+    u64 st = load64(rt + 0x00)
+    u64 before = kr_queue_count(st)
+    sp_scan_dir(rt, g_ext_dir)
+    sp_scan_dir(rt, g_int_dir)
+    sp_scan_dir(rt, "/sdcard/Music")
+    sp_scan_dir(rt, "/sdcard/Download")
+    sp_scan_dir(rt, "/sdcard/Documents")
+    sp_scan_dir(rt, "/sdcard/Podcasts")
+    u64 after = kr_queue_count(st)
+    if before == 0 && after > 0 { g_reload_req = 1 }
+    if after > before {
+        sp_log("Rescan found new MP3 track(s)!")
+        u64[1] wtid
+        pthread_create(wtid, 0, fn_addr("spicy_whisper_thread"), 0)
+    }
+}
+
+// ---- Pure-KernRift In-App File Browser (for + ADD TRACK on Android) ----
+
+fn sp_browser_load(u64 dir_path) {
+    if g_br_dir == 0 {
+        g_br_dir   = sp_alloc_zero(512)
+        g_br_names = sp_alloc_zero(64 * 256)
+        g_br_paths = sp_alloc_zero(64 * 512)
+        g_br_isdir = sp_alloc_zero(64 * 8)
+    }
+    sp_strcpy(g_br_dir, dir_path, 500)
+    g_br_count  = 0
+    g_br_scroll = 0
+
+    // Add ".." parent entry if not root "/"
+    u64 dlen = sp_strlen(g_br_dir)
+    if dlen > 1 {
+        sp_strcpy(g_br_names, ".. (Parent Folder)", 250)
+        u64 p = sp_strcpy(g_br_paths, g_br_dir, 500)
+        while p > 1 && load8(g_br_paths + p - 1) == 47 { p = p - 1 }
+        while p > 1 && load8(g_br_paths + p - 1) != 47 { p = p - 1 }
+        if p > 1 { store8(g_br_paths + p - 1, 0) } else { store8(g_br_paths + 1, 0) }
+        store64(g_br_isdir, 1)
+        g_br_count = 1
+    }
+
+    u64 dp = opendir(g_br_dir)
+    if dp == 0 { return }
+    // Pass 1: directories & .mp3 files (cap 64)
+    while g_br_count < 64 {
+        u64 ent = readdir(dp)
+        if ent == 0 { break }
+        u64 dname = ent + 19
+        u64 dtype = load8(ent + 18) // DT_DIR = 4
+        if load8(dname) == 46 { continue } // skip hidden / . / ..
+        u64 is_d = 0
+        if dtype == 4 { is_d = 1 }
+        if is_d == 0 && sp_has_ext_mp3(dname) == 0 { continue }
+
+        u64 idx = g_br_count
+        u64 np  = g_br_names + idx * 256
+        u64 pp  = g_br_paths + idx * 512
+        if is_d != 0 {
+            u64 no = sp_strcpy(np, "[DIR] ", 250)
+            sp_strcat(np, no, dname, 250)
+        } else {
+            sp_strcpy(np, dname, 250)
+        }
+        u64 po = sp_strcpy(pp, g_br_dir, 500)
+        if po > 0 && load8(pp + po - 1) != 47 { po = sp_strcat(pp, po, "/", 505) }
+        sp_strcat(pp, po, dname, 510)
+        store64(g_br_isdir + idx * 8, is_d)
+        g_br_count = g_br_count + 1
+    }
+    closedir(dp)
+}
+
+fn sp_browser_open() {
+    g_br_open = 1
+    u64 dp = opendir("/sdcard/Music")
+    if dp != 0 {
+        closedir(dp)
+        sp_browser_load("/sdcard/Music")
+    } else if g_ext_dir != 0 {
+        sp_browser_load(g_ext_dir)
+    } else {
+        sp_browser_load("/sdcard")
+    }
+}
+
+fn sp_browser_tap(u64 x, u64 y) {
+    u64 w = g_ui_w
+    u64 h = g_ui_h
+    // Top-right [CLOSE] button: [w-140..w-20, 20..68]
+    if x >= w - 140 && x <= w - 20 && y >= 20 && y <= 68 {
+        g_br_open = 0
+        return
+    }
+    // Quick-jump folder tabs row: y in [80..124]
+    if y >= 80 && y <= 124 {
+        u64 tw = (w - 40) / 4
+        if x >= 20 && x < 20 + tw {
+            if g_ext_dir != 0 { sp_browser_load(g_ext_dir) }
+            return
+        } else if x >= 20 + tw && x < 20 + tw * 2 {
+            sp_browser_load("/sdcard/Music")
+            return
+        } else if x >= 20 + tw * 2 && x < 20 + tw * 3 {
+            sp_browser_load("/sdcard/Download")
+            return
+        } else if x >= 20 + tw * 3 && x < w - 20 {
+            sp_browser_load("/sdcard")
+            return
+        }
+    }
+    // Bottom [PREV PAGE] / [NEXT PAGE] scroll buttons: y in [h-68..h-18]
+    if y >= h - 68 && y <= h - 18 {
+        u64 max_vis = (h - 250) / 56
+        if max_vis < 1 { max_vis = 1 }
+        if x < w / 2 {
+            if g_br_scroll >= max_vis { g_br_scroll = g_br_scroll - max_vis } else { g_br_scroll = 0 }
+        } else {
+            if g_br_scroll + max_vis < g_br_count { g_br_scroll = g_br_scroll + max_vis }
+        }
+        return
+    }
+    // File list rows: start y = 176, row height = 56
+    if y >= 176 && y < h - 80 {
+        u64 row = (y - 176) / 56 + g_br_scroll
+        if row < g_br_count {
+            u64 is_d = load64(g_br_isdir + row * 8)
+            u64 path = g_br_paths + row * 512
+            if is_d != 0 {
+                u8[512] next_dir
+                sp_strcpy(next_dir, path, 500)
+                sp_browser_load(next_dir)
+            } else {
+                // Add & immediately play selected MP3!
+                u64 rt = g_rt
+                if rt != 0 {
+                    u64 st = load64(rt + 0x00)
+                    u64 before = kr_queue_count(st)
+                    sp_add_mp3(rt, path)
+                    u64 after = kr_queue_count(st)
+                    // Jump to newly added (or existing) track
+                    u64 qc = after
+                    u64 i = 0
+                    while i < qc {
+                        if sp_str_eq(kr_queue_path(st, i), path) != 0 {
+                            kr_queue_jump(st, i)
+                            g_reload_req = 1
+                            break
+                        }
+                        i = i + 1
+                    }
+                    if after > before {
+                        u64[1] wtid
+                        pthread_create(wtid, 0, fn_addr("spicy_whisper_thread"), 0)
+                    }
+                }
+                g_br_open = 0
+            }
+        }
+    }
+}
+
+fn sp_browser_render(u64 ui) {
+    u64 w = g_ui_w
+    u64 h = g_ui_h
+    u64 font16 = load64(ui + 0x30)
+    u64 font24 = load64(ui + 0x38)
+
+    // Full dark-glass modal backdrop
+    ui_rect_a(ui, 0, 0, w, h, (242 << 24) | 0x0D0B18)
+
+    // Header + [CLOSE] button
+    ui_text(ui, font24, 24, 30, (256 << 32) | (255 << 24) | 0xF5BE2D, "ADD TRACK")
+    ui_rect_a(ui, w - 136, 22, 116, 44, (230 << 24) | 0x3B204A)
+    ui_text(ui, font16, w - 106, 36, (256 << 32) | (255 << 24) | 0xFFFFFF, "CLOSE")
+
+    // Quick-jump tabs: App Files | Music | Download | /sdcard
+    u64 tw = (w - 40) / 4
+    ui_rect_a(ui, 20,          82, tw - 8, 40, (220 << 24) | 0x221B3A)
+    ui_rect_a(ui, 20 + tw,     82, tw - 8, 40, (220 << 24) | 0x221B3A)
+    ui_rect_a(ui, 20 + tw * 2, 82, tw - 8, 40, (220 << 24) | 0x221B3A)
+    ui_rect_a(ui, 20 + tw * 3, 82, tw - 8, 40, (220 << 24) | 0x221B3A)
+    ui_text(ui, font16, 32,          94, (256 << 32) | (255 << 24) | 0xE2D9FF, "App Files")
+    ui_text(ui, font16, 32 + tw,     94, (256 << 32) | (255 << 24) | 0xE2D9FF, "Music")
+    ui_text(ui, font16, 32 + tw * 2, 94, (256 << 32) | (255 << 24) | 0xE2D9FF, "Download")
+    ui_text(ui, font16, 32 + tw * 3, 94, (256 << 32) | (255 << 24) | 0xE2D9FF, "/sdcard")
+
+    // Current path bar
+    ui_rect_a(ui, 20, 134, w - 40, 32, (200 << 24) | 0x161229)
+    ui_text(ui, font16, 28, 142, (220 << 32) | (210 << 24) | 0x9CA3AF, g_br_dir)
+
+    // File rows
+    u64 max_vis = (h - 250) / 56
+    if g_br_count == 0 {
+        ui_text(ui, font16, 28, 200, (256 << 32) | (220 << 24) | 0x9CA3AF, "No audio files here. Tap App Files or Music.")
+    } else {
+        u64 i = 0
+        while i < max_vis && (g_br_scroll + i) < g_br_count {
+            u64 idx = g_br_scroll + i
+            u64 ry  = 176 + i * 56
+            u64 is_d = load64(g_br_isdir + idx * 8)
+            u64 bg = (190 << 24) | 0x1A1530
+            if (i & 1) != 0 { bg = (190 << 24) | 0x141026 }
+            ui_rect_a(ui, 20, ry, w - 40, 50, bg)
+            u64 col = 0xFFFFFF
+            if is_d != 0 { col = 0xF5BE2D }
+            ui_text(ui, font16, 34, ry + 16, (256 << 32) | (255 << 24) | col, g_br_names + idx * 256)
+            i = i + 1
+        }
+    }
+    // Bottom scroll pagination buttons
+    ui_rect_a(ui, 20,          h - 66, (w - 52) / 2, 46, (220 << 24) | 0x221B3A)
+    ui_rect_a(ui, 32 + (w - 52) / 2, h - 66, (w - 52) / 2, 46, (220 << 24) | 0x221B3A)
+    ui_text(ui, font16, 44,                h - 50, (256 << 32) | (255 << 24) | 0xE2D9FF, "< PREV PAGE")
+    ui_text(ui, font16, 56 + (w - 52) / 2, h - 50, (256 << 32) | (255 << 24) | 0xE2D9FF, "NEXT PAGE >")
+}
+
+// ---- Render & UI Thread ----
+
+fn spicy_apk_thread(u64 arg) -> u64 {
+    sp_log("SpicyRift render thread started")
+
+    u64 st     = sp_alloc_zero(512 * 1024)
+    u64 rscr   = sp_alloc_zero(262144)
+    u64 ui     = sp_alloc_zero(4096)
+    u64 xw     = sp_alloc_zero(4096)
+    u64 mp3dec = sp_alloc_zero(131072)
+    u64 offs   = sp_alloc_zero(262144)
+    u64 rt     = sp_alloc_zero(4096)
+    u64 sw_fb  = sp_alloc_zero(1280 * 1600 * 4)
+
+    store64(rt + 0x00, st)
+    store64(rt + 0x20, mp3dec)
+    store64(rt + 0x48, offs)
+
+    kr_queue_clear(st)
+    sp_scan_dir(rt, g_ext_dir)
+    sp_scan_dir(rt, g_int_dir)
+    sp_scan_dir(rt, "/sdcard/Music")
+    sp_scan_dir(rt, "/sdcard/Download")
+    g_rt = rt
+    if kr_queue_count(st) > 0 {
+        sp_log("Loaded MP3 track(s) into SpicyRift queue!")
+        g_reload_req = 1
+        u64[1] wtid
+        pthread_create(wtid, 0, fn_addr("spicy_whisper_thread"), 0)
+    } else {
+        sp_log("No MP3 tracks found yet; push tracks to externalDataPath or /sdcard/Music")
+    }
+
+    // Spawn dedicated real-time audio thread
+    u64[1] atid
+    pthread_create(atid, 0, fn_addr("spicy_audio_thread"), 0)
+
+    store64(ui + 0x00, st)
+    store64(ui + 0x08, rscr)
+    store64(ui + 0x10, xw)
+    store64(ui + 0x18, sw_fb)
+    store64(ui + 0x20, g_ui_w)
+    store64(ui + 0x28, g_ui_h)
+    store64(ui + 0x30, kr_font_blob(16))
+    store64(ui + 0x38, kr_font_blob(24))
+    store64(ui + 0x40, kr_font_blob(32))
+    store64(ui + 0x810, rt + 0xB00) // 24-band Goertzel spectrum visualizer buffer
+
+    u64 ts = rt + 0x100
+    u64 start_t = sp_now_ms(ts)
+    u64 last_t  = start_t
+    u64 configured_gen = 0
+    u64 frame_count = 0
+
+    while g_running != 0 {
+        u64 win = g_window
+        if win == 0 || g_paused_bg != 0 {
+            sp_sync_input_queue()
+            usleep(16000)
+            last_t = sp_now_ms(ts)
+            continue
+        }
+
+        if g_win_gen != configured_gen {
+            u64 pw = ANativeWindow_getWidth(win)
+            u64 ph = ANativeWindow_getHeight(win)
+            if pw < 320 { pw = 720 }
+            if ph < 320 { ph = 1280 }
+            g_phys_w = pw
+            g_phys_h = ph
+
+            // Match device aspect ratio cleanly (sharp on phones AND Z Fold 5 inner screen)
+            u64 bw = 720
+            if pw * 4 > ph * 3 { bw = 960 } // wide / unfolded tablet screen
+            u64 bh = (bw * ph) / pw
+            if bh < 640  { bh = 640 }
+            if bh > 1560 { bh = 1560 }
+            g_buf_w = bw
+            g_buf_h = bh
+            if g_fullscreen != 0 {
+                g_pad_top = 12
+                g_pad_bot = 12
+            } else {
+                g_pad_top = 72
+                g_pad_bot = 72
+            }
+            g_ui_w = bw
+            g_ui_h = bh - g_pad_top - g_pad_bot
+            store64(ui + 0x20, g_ui_w)
+            store64(ui + 0x28, g_ui_h)
+
+            ANativeWindow_setBuffersGeometry(win, g_buf_w, g_buf_h, 1)
+            configured_gen = g_win_gen
+            sp_log("ANativeWindow configured to native aspect ratio + safe insets")
+        }
+
+        u64 t_now = sp_now_ms(ts)
+        u64 dt = t_now - last_t
+        if dt > 100 { dt = 100 }
+        last_t = t_now
+
+        u64 ended = g_track_ended
+        if ended != 0 { g_track_ended = 0 }
+
+        store64(ui + 0x48, g_pos_ms)
+        store64(ui + 0x50, g_dur_ms)
+        store64(ui + 0x58, g_playing)
+        store64(ui + 0x60, g_volume)
+        store64(ui + 0x68, g_rms_q8)
+        store64(ui + 0x70, t_now - start_t)
+        store64(ui + 0x78, dt)
+        store64(ui + 0x80, t_now)
+        store64(ui + 0x88, 0)
+        store64(ui + 0x90, ended)
+
+        if g_lrc_reload != 0 {
+            u64 rtid = g_lrc_reload - 1
+            g_lrc_reload = 0
+            if kr_queue_count(st) > 0 && kr_queue_slot_track(st, kr_queue_cur_slot(st)) == rtid {
+                u64 nlrc = kr_queue_lrc_path(st, rtid)
+                if nlrc != 0 && load8(nlrc) != 0 {
+                    u64[1] lsz_box
+                    u64 lbuf = rt_read_whole_file(nlrc, lsz_box)
+                    if lbuf != 0 {
+                        kr_lyrics_clear(st)
+                        kr_lyrics_parse(st, lbuf, load64(lsz_box), g_dur_ms)
+                        rt_munmap(lbuf, load64(lsz_box) + 16)
+                        sp_log("Live UI reloaded freshly Whisper-synced .lrc lyrics!")
+                    }
+                }
+            }
+        }
+
+        kr_app_step(ui)
+        u64 flags = load64(ui + 0xC0)
+        if (flags & 1) != 0 { g_running = 0; break }
+        if (flags & 4) != 0 { g_playing = 1 - g_playing }
+        if (flags & 16) != 0 { g_reload_req = 1 }
+        if (flags & 32) != 0 { g_seek_ms = load64(ui + 0xE0); g_seek_req = 1 }
+        if (flags & 64) != 0 { g_volume = load64(ui + 0xE8) }
+        if (flags & 256) != 0 {
+            u64 fs = load64(ui + 0x800)
+            g_fullscreen = fs
+            if g_activity != 0 {
+                if fs != 0 {
+                    ANativeActivity_setWindowFlags(g_activity, 0x400, 0) // AWINDOW_FLAG_FULLSCREEN
+                } else {
+                    ANativeActivity_setWindowFlags(g_activity, 0, 0x400)
+                }
+            }
+            g_win_gen = g_win_gen + 1
+        }
+        if (flags & 512) != 0 { sp_browser_open() }
+
+        kr_app_render(ui)
+        if g_whisper_active != 0 && g_br_open == 0 {
+            ui_rect_a(ui, 16, 14, 210, 32, (220 << 24) | 0x4A2E08)
+            ui_text(ui, load64(ui + 0x30), 28, 22, (220 << 32) | (255 << 24) | 0xF5BE2D, "WHISPER SYNCING...")
+        }
+        if g_br_open != 0 { sp_browser_render(ui) }
+
+        // Blit sw_fb -> ANativeWindow RGBA_8888 with top/bottom safe-area bars
+        u8[48] nbuf
+        if ANativeWindow_lock(win, nbuf, 0) == 0 {
+            u64 bw = load32(nbuf + 0)
+            u64 bh = load32(nbuf + 4)
+            u64 bstride = load32(nbuf + 8)
+            u64 bbits = load64(nbuf + 16)
+            u64 bg_px = 0xFF140A0A // dark indigo/obsidian safe-area fill
+
+            // Top safe-area inset
+            u64 y = 0
+            while y < g_pad_top && y < bh {
+                u64 drow = bbits + y * bstride * 4
+                u64 x = 0
+                while x < bw { store32(drow + x * 4, bg_px); x = x + 1 }
+                y = y + 1
+            }
+            // Main UI canvas (R <-> B swap from ARGB to RGBA)
+            u64 cw = g_ui_w
+            if bw < cw { cw = bw }
+            u64 uy = 0
+            while uy < g_ui_h && (g_pad_top + uy) < bh {
+                u64 srow = sw_fb + uy * g_ui_w * 4
+                u64 drow = bbits + (g_pad_top + uy) * bstride * 4
+                u64 x = 0
+                while x < cw {
+                    u64 px = load32(srow + x * 4)
+                    u64 rb = ((px & 0xFF) << 16) | ((px >> 16) & 0xFF) | (px & 0xFF00FF00)
+                    store32(drow + x * 4, rb)
+                    x = x + 1
+                }
+                uy = uy + 1
+            }
+            // Bottom safe-area inset
+            y = g_pad_top + g_ui_h
+            while y < bh {
+                u64 drow = bbits + y * bstride * 4
+                u64 x = 0
+                while x < bw { store32(drow + x * 4, bg_px); x = x + 1 }
+                y = y + 1
+            }
+            ANativeWindow_unlockAndPost(win)
+            if frame_count == 0 { sp_log("First SpicyRift UI frame rendered to ANativeWindow!") }
+            frame_count = frame_count + 1
+        }
+        usleep(12000)
+    }
+
+    if g_attached_iq != 0 {
+        AInputQueue_detachLooper(g_attached_iq)
+        g_attached_iq = 0
+    }
+    return 0
+}
+
+// ---- ANativeActivity Lifecycle Callbacks ----
+
+fn on_resume(u64 activity)  { g_paused_bg = 0 }
+fn on_pause(u64 activity)   { g_paused_bg = 1 }
+
+fn on_win_created(u64 activity, u64 window) {
+    g_window = window
+    g_win_gen = g_win_gen + 1
+}
+
+fn on_win_resized(u64 activity, u64 window) {
+    g_window = window
+    g_win_gen = g_win_gen + 1
+}
+
+fn on_win_destroyed(u64 activity, u64 window) {
+    g_window = 0
+}
+
+fn on_iq_created(u64 activity, u64 queue) {
+    g_pending_iq = queue
+}
+
+fn on_iq_destroyed(u64 activity, u64 queue) {
+    g_pending_iq = 0
+}
+
+fn on_destroy(u64 activity) {
+    g_running = 0
+    g_window  = 0
+    g_pending_iq = 0
+}
+
+@export
+fn ANativeActivity_onCreate(u64 activity, u64 saved_state, u64 saved_state_size) {
+    sp_log("SpicyRift ANativeActivity_onCreate!")
+    g_activity = activity
+    g_int_dir = load64(activity + 32)
+    g_ext_dir = load64(activity + 40)
+    g_running = 1
+    g_paused_bg = 0
+
+    u64 cbs = load64(activity)
+    store64(cbs + 8,  fn_addr("on_resume"))
+    store64(cbs + 24, fn_addr("on_pause"))
+    store64(cbs + 40, fn_addr("on_destroy"))
+    store64(cbs + 56, fn_addr("on_win_created"))
+    store64(cbs + 64, fn_addr("on_win_resized"))
+    store64(cbs + 80, fn_addr("on_win_destroyed"))
+    store64(cbs + 88, fn_addr("on_iq_created"))
+    store64(cbs + 96, fn_addr("on_iq_destroyed"))
+
+    u64[1] tid
+    pthread_create(tid, 0, fn_addr("spicy_apk_thread"), 0)
+}

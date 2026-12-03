@@ -1,0 +1,272 @@
+// src/android_mediandk.kr -- Pure-KernRift Android libmediandk.so (AMediaExtractor + AMediaCodec)
+//
+// Zero Java, zero NDK headers: dynamically loads libmediandk.so (Android 5.0+ / API 21+)
+// to decode M4A/MP4/DASH AAC, OGG/OPUS, FLAC, WAV, and any container Android supports,
+// outputting 16-bit stereo PCM frames directly for SpicyRift's AAudio + Goertzel visualizer.
+
+static u64 mdk_lib = 0
+static u64 p_ext_new      = 0
+static u64 p_ext_del      = 0
+static u64 p_ext_setfd    = 0
+static u64 p_ext_tcnt     = 0
+static u64 p_ext_tfmt     = 0
+static u64 p_ext_sel      = 0
+static u64 p_ext_read     = 0
+static u64 p_ext_stime    = 0
+static u64 p_ext_adv      = 0
+static u64 p_ext_seek     = 0
+static u64 p_fmt_del      = 0
+static u64 p_fmt_getstr   = 0
+static u64 p_fmt_geti32   = 0
+static u64 p_fmt_geti64   = 0
+static u64 p_cod_create   = 0
+static u64 p_cod_cfg      = 0
+static u64 p_cod_start    = 0
+static u64 p_cod_stop     = 0
+static u64 p_cod_del      = 0
+static u64 p_cod_flush    = 0
+static u64 p_cod_deq_in   = 0
+static u64 p_cod_get_in   = 0
+static u64 p_cod_que_in   = 0
+static u64 p_cod_deq_out  = 0
+static u64 p_cod_get_out  = 0
+static u64 p_cod_rel_out  = 0
+
+// Active MediaCodec session state
+static u64 mdk_ext   = 0
+static u64 mdk_codec = 0
+static i64 mdk_fd    = 0 - 1
+static u64 mdk_ch    = 2
+static u64 mdk_rate  = 44100
+static u64 mdk_eof_in  = 0
+static u64 mdk_eof_out = 0
+
+fn mdk_load() -> u64 {
+    if mdk_lib != 0 { return 1 }
+    mdk_lib = dlopen("libmediandk.so", 1)
+    if mdk_lib == 0 { return 0 }
+    p_ext_new     = dlsym(mdk_lib, "AMediaExtractor_new")
+    p_ext_del     = dlsym(mdk_lib, "AMediaExtractor_delete")
+    p_ext_setfd   = dlsym(mdk_lib, "AMediaExtractor_setDataSourceFd")
+    p_ext_tcnt    = dlsym(mdk_lib, "AMediaExtractor_getTrackCount")
+    p_ext_tfmt    = dlsym(mdk_lib, "AMediaExtractor_getTrackFormat")
+    p_ext_sel     = dlsym(mdk_lib, "AMediaExtractor_selectTrack")
+    p_ext_read    = dlsym(mdk_lib, "AMediaExtractor_readSampleData")
+    p_ext_stime   = dlsym(mdk_lib, "AMediaExtractor_getSampleTime")
+    p_ext_adv     = dlsym(mdk_lib, "AMediaExtractor_advance")
+    p_ext_seek    = dlsym(mdk_lib, "AMediaExtractor_seekTo")
+    p_fmt_del     = dlsym(mdk_lib, "AMediaFormat_delete")
+    p_fmt_getstr  = dlsym(mdk_lib, "AMediaFormat_getString")
+    p_fmt_geti32  = dlsym(mdk_lib, "AMediaFormat_getInt32")
+    p_fmt_geti64  = dlsym(mdk_lib, "AMediaFormat_getInt64")
+    p_cod_create  = dlsym(mdk_lib, "AMediaCodec_createDecoderByType")
+    p_cod_cfg     = dlsym(mdk_lib, "AMediaCodec_configure")
+    p_cod_start   = dlsym(mdk_lib, "AMediaCodec_start")
+    p_cod_stop    = dlsym(mdk_lib, "AMediaCodec_stop")
+    p_cod_del     = dlsym(mdk_lib, "AMediaCodec_delete")
+    p_cod_flush   = dlsym(mdk_lib, "AMediaCodec_flush")
+    p_cod_deq_in  = dlsym(mdk_lib, "AMediaCodec_dequeueInputBuffer")
+    p_cod_get_in  = dlsym(mdk_lib, "AMediaCodec_getInputBuffer")
+    p_cod_que_in  = dlsym(mdk_lib, "AMediaCodec_queueInputBuffer")
+    p_cod_deq_out = dlsym(mdk_lib, "AMediaCodec_dequeueOutputBuffer")
+    p_cod_get_out = dlsym(mdk_lib, "AMediaCodec_getOutputBuffer")
+    p_cod_rel_out = dlsym(mdk_lib, "AMediaCodec_releaseOutputBuffer")
+    if p_ext_new == 0 || p_cod_create == 0 { mdk_lib = 0; return 0 }
+    return 1
+}
+
+fn mdk_close() {
+    if mdk_codec != 0 {
+        call_ptr(p_cod_stop, mdk_codec)
+        call_ptr(p_cod_del, mdk_codec)
+        mdk_codec = 0
+    }
+    if mdk_ext != 0 {
+        call_ptr(p_ext_del, mdk_ext)
+        mdk_ext = 0
+    }
+    if mdk_fd >= 0 {
+        close(mdk_fd)
+        mdk_fd = 0 - 1
+    }
+    mdk_eof_in  = 0
+    mdk_eof_out = 0
+}
+
+fn mdk_starts_audio(u64 mime) -> u64 {
+    if mime == 0 { return 0 }
+    if load8(mime + 0) != 97  { return 0 } // 'a'
+    if load8(mime + 1) != 117 { return 0 } // 'u'
+    if load8(mime + 2) != 100 { return 0 } // 'd'
+    if load8(mime + 3) != 105 { return 0 } // 'i'
+    if load8(mime + 4) != 111 { return 0 } // 'o'
+    if load8(mime + 5) != 47  { return 0 } // '/'
+    return 1
+}
+
+// Open any audio file via AMediaExtractor + AMediaCodec.
+// Writes rate, channels, duration_ms into out_info[0..2] (3 * u64). Returns 1 on success.
+fn mdk_open(u64 path, u64 out_info) -> u64 {
+    mdk_close()
+    if mdk_load() == 0 { return 0 }
+
+    i64 fd = open(path, 0, 0)
+    if fd < 0 { return 0 }
+    i64 sz_i = lseek(fd, 0, 2)
+    lseek(fd, 0, 0)
+    if sz_i <= 16 { close(fd); return 0 }
+    mdk_fd = fd
+
+    mdk_ext = call_ptr(p_ext_new)
+    if mdk_ext == 0 { mdk_close(); return 0 }
+
+    i64 rc = call_ptr(p_ext_setfd, mdk_ext, fd, 0, sz_i)
+    if rc != 0 { mdk_close(); return 0 }
+
+    u64 ntracks = call_ptr(p_ext_tcnt, mdk_ext)
+    u64 found_fmt = 0
+    u64 found_mime = 0
+    u64 ti = 0
+    while ti < ntracks {
+        u64 fmt = call_ptr(p_ext_tfmt, mdk_ext, ti)
+        if fmt != 0 {
+            u64[1] mbox
+            store64(mbox, 0)
+            u64 ok = call_ptr(p_fmt_getstr, fmt, "mime", mbox)
+            u64 mime = load64(mbox)
+            if ok != 0 && mdk_starts_audio(mime) != 0 {
+                call_ptr(p_ext_sel, mdk_ext, ti)
+                found_fmt  = fmt
+                found_mime = mime
+                break
+            }
+            call_ptr(p_fmt_del, fmt)
+        }
+        ti = ti + 1
+    }
+    if found_fmt == 0 { mdk_close(); return 0 }
+
+    // Extract sample-rate, channel-count, durationUs
+    u64[1] i32_box
+    u64[1] i64_box
+    store64(i32_box, 44100)
+    call_ptr(p_fmt_geti32, found_fmt, "sample-rate", i32_box)
+    u64 rate = load32(i32_box)
+    if rate == 0 { rate = 44100 }
+
+    store64(i32_box, 2)
+    call_ptr(p_fmt_geti32, found_fmt, "channel-count", i32_box)
+    u64 ch = load32(i32_box)
+    if ch == 0 { ch = 2 }
+
+    store64(i64_box, 0)
+    call_ptr(p_fmt_geti64, found_fmt, "durationUs", i64_box)
+    u64 dur_ms = load64(i64_box) / 1000
+
+    mdk_codec = call_ptr(p_cod_create, found_mime)
+    if mdk_codec == 0 {
+        call_ptr(p_fmt_del, found_fmt)
+        mdk_close()
+        return 0
+    }
+    i64 crc = call_ptr(p_cod_cfg, mdk_codec, found_fmt, 0, 0, 0)
+    call_ptr(p_fmt_del, found_fmt)
+    if crc != 0 { mdk_close(); return 0 }
+    if call_ptr(p_cod_start, mdk_codec) != 0 { mdk_close(); return 0 }
+
+    mdk_rate = rate
+    mdk_ch   = ch
+    mdk_eof_in  = 0
+    mdk_eof_out = 0
+    store64(out_info + 0,  rate)
+    store64(out_info + 8,  ch)
+    store64(out_info + 16, dur_ms)
+    return 1
+}
+
+fn mdk_seek(u64 ms) {
+    if mdk_ext == 0 || mdk_codec == 0 { return }
+    call_ptr(p_ext_seek, mdk_ext, ms * 1000, 2) // AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC
+    call_ptr(p_cod_flush, mdk_codec)
+    mdk_eof_in  = 0
+    mdk_eof_out = 0
+}
+
+// Decode one PCM_I16 stereo chunk into out_pcm (max_frames stereo frames).
+// Writes presentation timestamp in ms to *out_pts_ms_box. Returns frames decoded (0 if none ready).
+// Sets *out_eof_box = 1 when end-of-stream is reached.
+fn mdk_decode_pcm(u64 out_pcm, u64 max_frames, u64 out_pts_ms_box, u64 out_eof_box) -> u64 {
+    store64(out_eof_box, 0)
+    if mdk_codec == 0 || mdk_ext == 0 { return 0 }
+
+    // 1. Feed up to 2 compressed samples into codec input buffers
+    u64 feeds = 0
+    while mdk_eof_in == 0 && feeds < 2 {
+        i64 in_idx = call_ptr(p_cod_deq_in, mdk_codec, 2000)
+        if in_idx < 0 { break }
+        u64[1] bsz_box
+        store64(bsz_box, 0)
+        u64 ibuf = call_ptr(p_cod_get_in, mdk_codec, in_idx, bsz_box)
+        u64 bcap = load64(bsz_box)
+        i64 nread = call_ptr(p_ext_read, mdk_ext, ibuf, bcap)
+        if nread < 0 {
+            // EOS (AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM = 4)
+            call_ptr(p_cod_que_in, mdk_codec, in_idx, 0, 0, 0, 4)
+            mdk_eof_in = 1
+            break
+        } else {
+            i64 pts = call_ptr(p_ext_stime, mdk_ext)
+            if pts < 0 { pts = 0 }
+            call_ptr(p_cod_que_in, mdk_codec, in_idx, 0, nread, pts, 0)
+            call_ptr(p_ext_adv, mdk_ext)
+        }
+        feeds = feeds + 1
+    }
+
+    // 2. Dequeue one decoded PCM_I16 output buffer
+    u8[32] binfo
+    i64 out_idx = call_ptr(p_cod_deq_out, mdk_codec, binfo, 8000)
+    if out_idx < 0 {
+        if mdk_eof_in != 0 && mdk_eof_out != 0 { store64(out_eof_box, 1) }
+        return 0
+    }
+    u64 off   = load32(binfo + 0)
+    u64 sz    = load32(binfo + 4)
+    i64 pts_u = load64(binfo + 8)
+    u64 flg   = load32(binfo + 16)
+    if pts_u >= 0 { store64(out_pts_ms_box, pts_u / 1000) }
+    if (flg & 4) != 0 {
+        mdk_eof_out = 1
+        store64(out_eof_box, 1)
+    }
+
+    u64[1] osz_box
+    u64 obuf = call_ptr(p_cod_get_out, mdk_codec, out_idx, osz_box)
+    u64 frames = 0
+    if obuf != 0 && sz > 0 {
+        u64 src = obuf + off
+        if mdk_ch == 1 {
+            frames = sz / 2
+            if frames > max_frames { frames = max_frames }
+            u64 k = 0
+            while k < frames {
+                u64 s = load16(src + k * 2)
+                store16(out_pcm + k * 4,     s)
+                store16(out_pcm + k * 4 + 2, s)
+                k = k + 1
+            }
+        } else {
+            u64 stride_b = mdk_ch * 2
+            frames = sz / stride_b
+            if frames > max_frames { frames = max_frames }
+            u64 k = 0
+            while k < frames {
+                store16(out_pcm + k * 4,     load16(src + k * stride_b))
+                store16(out_pcm + k * 4 + 2, load16(src + k * stride_b + 2))
+                k = k + 1
+            }
+        }
+    }
+    call_ptr(p_cod_rel_out, mdk_codec, out_idx, 0)
+    return frames
+}

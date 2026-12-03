@@ -28,50 +28,137 @@ fn ws_st_f32(u64 p, f32 v) {
     unsafe { *(p as f32) = v }
 }
 
-// Fast 8-wide AVX2 FMA dot product: sum_{k=0..n-1} a[k]*b[k]
+// Fast 8-wide AVX2 FMA dot product on x86_64 (arch_id 1=Linux, 3=Win, 8=Android),
+// 4-wide NEON FMLA on ARM64 (arch_id 2=Linux, 7=Android)
 fn ws_dot_avx2(u64 a, u64 b, u64 n, u64 out_f32) {
-    u64 n8 = n & (0 - 8)
-    asm {
-        "0xC5 0xFC 0x57 0xC0";             // vxorps ymm0, ymm0, ymm0
-        "0x48 0x31 0xC0";                  // xor rax, rax
-        "0x48 0x39 0xD0";                  // cmp rax, rdx
-        "0x7D 0x11";                       // jge +17
-        "0xC5 0xFC 0x10 0x0C 0x87";        // vmovups ymm1, [rdi+rax*4]
-        "0xC4 0xE2 0x75 0xB8 0x04 0x86";   // vfmadd231ps ymm0, ymm1, [rsi+rax*4]
-        "0x48 0x83 0xC0 0x08";             // add rax, 8
-        "0xEB 0xEA";                       // jmp -22
-        "0xC4 0xE3 0x7D 0x19 0xC1 0x01";   // vextractf128 xmm1, ymm0, 1
-        "0xC5 0xF8 0x58 0xC1";             // vaddps xmm0, xmm0, xmm1
-        "0xC5 0xFB 0x7C 0xC0";             // vhaddps xmm0, xmm0, xmm0
-        "0xC5 0xFB 0x7C 0xC0";             // vhaddps xmm0, xmm0, xmm0
-        "0xC5 0xFA 0x11 0x01";             // vmovss [rcx], xmm0
-        "0xC5 0xF8 0x77"                   // vzeroupper
-    } in(a -> rdi, b -> rsi, n8 -> rdx, out_f32 -> rcx) clobbers(rax)
-    if n8 < n {
-        f32 acc = ws_ld_f32(out_f32)
-        u64 k = n8
-        while k < n {
-            acc = acc + ws_ld_f32(a + k * 4) * ws_ld_f32(b + k * 4)
-            k = k + 1
+    if get_arch_id() == 1 {
+        u64 n8 = n & (0 - 8)
+        asm {
+            "0xC5 0xFC 0x57 0xC0";
+            "0x48 0x31 0xC0";
+            "0x48 0x39 0xD0";
+            "0x7D 0x11";
+            "0xC5 0xFC 0x10 0x0C 0x87";
+            "0xC4 0xE2 0x75 0xB8 0x04 0x86";
+            "0x48 0x83 0xC0 0x08";
+            "0xEB 0xEA";
+            "0xC4 0xE3 0x7D 0x19 0xC1 0x01";
+            "0xC5 0xF8 0x58 0xC1";
+            "0xC5 0xFB 0x7C 0xC0";
+            "0xC5 0xFB 0x7C 0xC0";
+            "0xC5 0xFA 0x11 0x01";
+            "0xC5 0xF8 0x77"
+        } in(a -> rdi, b -> rsi, n8 -> rdx, out_f32 -> rcx) clobbers(rax)
+        if n8 < n {
+            f32 acc = ws_ld_f32(out_f32)
+            u64 k = n8
+            while k < n { acc = acc + ws_ld_f32(a + k * 4) * ws_ld_f32(b + k * 4); k = k + 1 }
+            ws_st_f32(out_f32, acc)
         }
+    }
+    if get_arch_id() == 3 {
+        u64 n8 = n & (0 - 8)
+        asm {
+            "0xC5 0xFC 0x57 0xC0";
+            "0x48 0x31 0xC0";
+            "0x48 0x39 0xD0";
+            "0x7D 0x11";
+            "0xC5 0xFC 0x10 0x0C 0x87";
+            "0xC4 0xE2 0x75 0xB8 0x04 0x86";
+            "0x48 0x83 0xC0 0x08";
+            "0xEB 0xEA";
+            "0xC4 0xE3 0x7D 0x19 0xC1 0x01";
+            "0xC5 0xF8 0x58 0xC1";
+            "0xC5 0xFB 0x7C 0xC0";
+            "0xC5 0xFB 0x7C 0xC0";
+            "0xC5 0xFA 0x11 0x01";
+            "0xC5 0xF8 0x77"
+        } in(a -> rdi, b -> rsi, n8 -> rdx, out_f32 -> rcx) clobbers(rax)
+        if n8 < n {
+            f32 acc = ws_ld_f32(out_f32)
+            u64 k = n8
+            while k < n { acc = acc + ws_ld_f32(a + k * 4) * ws_ld_f32(b + k * 4); k = k + 1 }
+            ws_st_f32(out_f32, acc)
+        }
+    }
+    if get_arch_id() == 8 {
+        f32 acc = 0.0f
+        u64 k = 0
+        while k < n { acc = acc + ws_ld_f32(a + k * 4) * ws_ld_f32(b + k * 4); k = k + 1 }
         ws_st_f32(out_f32, acc)
+    }
+    if get_arch_id() == 7 {
+        // 4-wide ARM64 NEON FMLA dot product: sum_{k=0..n-1} a[k]*b[k]
+        u64 n4 = n & (0 - 4)
+        asm {
+            "0x4F000400"; // movi v0.4s, #0
+            "0xF100105F"; // cmp x2, #4
+            "0x540000CB"; // b.lt +24
+            "0x3CC10401"; // ldr q1, [x0], #16
+            "0x3CC10422"; // ldr q2, [x1], #16
+            "0x4E22CC20"; // fmla v0.4s, v1.4s, v2.4s
+            "0xD1001042"; // sub x2, x2, #4
+            "0x17FFFFFA"; // b -24
+            "0x6E20D400"; // faddp v0.4s, v0.4s, v0.4s
+            "0x7E30D800"; // faddp s0, v0.2s
+            "0xBD000060"  // str s0, [x3]
+        } in(a -> x0, b -> x1, n4 -> x2, out_f32 -> x3) clobbers(x0, x1, x2)
+        if n4 < n {
+            f32 acc = ws_ld_f32(out_f32)
+            u64 k = n4
+            while k < n { acc = acc + ws_ld_f32(a + k * 4) * ws_ld_f32(b + k * 4); k = k + 1 }
+            ws_st_f32(out_f32, acc)
+        }
     }
 }
 
-// Fast 8-wide AVX2 FMA axpy for 64 f32 elements: dst[0..63] += (*scale_ptr) * src[0..63]
+// Fast 8-wide AVX2 FMA axpy for 64 f32 elements on x86_64, 4-wide NEON FMLA on ARM64
 fn ws_axpy64_avx2(u64 dst, u64 src, u64 scale_ptr) {
-    asm {
-        "0xC4 0xE2 0x7D 0x18 0x02";        // vbroadcastss ymm0, [rdx]
-        "0x48 0x31 0xC0";                  // xor rax, rax
-        "0x48 0x83 0xF8 0x40";             // cmp rax, 64            (4B)
-        "0x7D 0x16";                       // jge +22                (2B)
-        "0xC5 0xFC 0x10 0x0C 0x87";        // vmovups ymm1, [rdi+rax*4] (5B)
-        "0xC4 0xE2 0x7D 0xB8 0x0C 0x86";   // vfmadd231ps ymm1, ymm0, [rsi+rax*4] (6B)
-        "0xC5 0xFC 0x11 0x0C 0x87";        // vmovups [rdi+rax*4], ymm1 (5B)
-        "0x48 0x83 0xC0 0x08";             // add rax, 8             (4B)
-        "0xEB 0xE4";                       // jmp -28                (2B)
-        "0xC5 0xF8 0x77"                   // vzeroupper
-    } in(dst -> rdi, src -> rsi, scale_ptr -> rdx) clobbers(rax)
+    if get_arch_id() == 1 {
+        asm {
+            "0xC4 0xE2 0x7D 0x18 0x02";
+            "0x48 0x31 0xC0";
+            "0x48 0x83 0xF8 0x40";
+            "0x7D 0x16";
+            "0xC5 0xFC 0x10 0x0C 0x87";
+            "0xC4 0xE2 0x7D 0xB8 0x0C 0x86";
+            "0xC5 0xFC 0x11 0x0C 0x87";
+            "0x48 0x83 0xC0 0x08";
+            "0xEB 0xE4";
+            "0xC5 0xF8 0x77"
+        } in(dst -> rdi, src -> rsi, scale_ptr -> rdx) clobbers(rax)
+    }
+    if get_arch_id() == 3 {
+        asm {
+            "0xC4 0xE2 0x7D 0x18 0x02";
+            "0x48 0x31 0xC0";
+            "0x48 0x83 0xF8 0x40";
+            "0x7D 0x16";
+            "0xC5 0xFC 0x10 0x0C 0x87";
+            "0xC4 0xE2 0x7D 0xB8 0x0C 0x86";
+            "0xC5 0xFC 0x11 0x0C 0x87";
+            "0x48 0x83 0xC0 0x08";
+            "0xEB 0xE4";
+            "0xC5 0xF8 0x77"
+        } in(dst -> rdi, src -> rsi, scale_ptr -> rdx) clobbers(rax)
+    }
+    if get_arch_id() == 8 {
+        f32 sc = ws_ld_f32(scale_ptr)
+        u64 k = 0
+        while k < 64 { ws_st_f32(dst + k * 4, ws_ld_f32(dst + k * 4) + sc * ws_ld_f32(src + k * 4)); k = k + 1 }
+    }
+    if get_arch_id() == 7 {
+        asm {
+            "0x4D40C840"; // ld1r {v0.4s}, [x2]
+            "0xD2800203"; // mov x3, #16
+            "0x3DC00001"; // ldr q1, [x0]
+            "0x3CC10422"; // ldr q2, [x1], #16
+            "0x4E20CC41"; // fmla v1.4s, v2.4s, v0.4s
+            "0x3C810401"; // str q1, [x0], #16
+            "0xF1000463"; // subs x3, x3, #1
+            "0x54FFFF61"  // b.ne -20
+        } in(dst -> x0, src -> x1, scale_ptr -> x2) clobbers(x0, x1, x3)
+    }
 }
 
 fn ws_sqrt_f64(f64 x) -> f64 {
@@ -1067,7 +1154,7 @@ fn ws_open_model_any(u64 st_ctx, u64 mp3_path) -> i64 {
             }
         }
     }
-    // 3. Portable fallback (Linux + Windows): <parent_of_track_dir>/models/whisper-tiny.en/...
+    // 3. Portable fallback (Linux + Windows + Android): <dir_of_track>/models/ or <parent_of_track_dir>/models/
     u64 mlen = ws_str_copy(p_base, mp3_path, 480)
     i64 slashes = 0
     i64 p = mlen - 1
@@ -1075,9 +1162,9 @@ fn ws_open_model_any(u64 st_ctx, u64 mp3_path) -> i64 {
         u64 ch = load8(p_base + p)
         if ch == 47 || ch == 92 {
             slashes = slashes + 1
-            if slashes == 2 {
+            if slashes == 1 || slashes == 2 {
                 if ws_open_model_with_base(st_ctx, p_base, p + 1, p_st, p_vb) == 0 { return 0 }
-                break
+                if slashes == 2 { break }
             }
         }
         p = p - 1
