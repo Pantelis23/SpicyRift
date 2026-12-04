@@ -28,9 +28,10 @@ $(APK_OUT): $(SRCS) assets/icon.png
 	$(KRC) --emit=apk --apk-fat --apk-min-sdk=21 \
 		--apk-pkg=org.heniokhos.spicyrift \
 		--apk-label=SpicyRift \
-		--apk-version-code=11 \
-		--apk-version-name=0.5.0-android \
+		--apk-version-code=12 \
+		--apk-version-name=0.6.0-android \
 		--apk-icon=assets/icon.png \
+		--apk-media-service \
 		--apk-perm=READ_MEDIA_AUDIO \
 		--apk-perm=READ_EXTERNAL_STORAGE \
 		src/main_android_apk.kr -o $(APK_OUT)

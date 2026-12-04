@@ -1,0 +1,535 @@
+// src/android_media_svc.kr -- Pure-KernRift Android Foreground Media Service & Notification Controls
+//
+// Zero Java source: pairs with KernRift's `--apk-media-service` 736-byte Dalvik bridge
+// (`org.heniokhos.KrMediaService`) to run a real Android 14-17 FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+// service with clickable Prev / Play-Pause / Next notification & lockscreen buttons.
+
+static u64 g_ams_cmd       = 0 // 1=Prev, 2=Play/Pause, 3=Next
+static u64 g_ams_sdk       = 24
+static u64 g_ams_title_buf = 0 // 256B
+static u64 g_ams_playing   = 1
+static u64 g_ams_chan_done = 0
+static u64 g_ams_reg_done  = 0
+
+// Register Java_org_heniokhos_KrMediaService_nativeOnStart via JNI RegisterNatives
+// (NativeActivity dlopens libmain.so directly without System.loadLibrary, so ART
+// needs RegisterNatives on the app's PathClassLoader before KrMediaService starts).
+fn ams_register_natives(u64 activity) {
+    if activity == 0 || g_ams_reg_done != 0 { return }
+    g_ams_sdk = load32(activity + 48)
+    u64 env   = load64(activity + 16)
+    u64 clazz = load64(activity + 24)
+    if env == 0 || clazz == 0 { return }
+
+    u64 t = load64(env)
+    u64 fn_exc_clear  = load64(t + 17 * 8)
+    u64 fn_get_cls    = load64(t + 31 * 8)
+    u64 fn_get_mid    = load64(t + 33 * 8)
+    u64 fn_call_obj_a = load64(t + 36 * 8)
+    u64 fn_new_str    = load64(t + 167 * 8)
+    u64 fn_reg_nat    = load64(t + 215 * 8)
+
+    u64 act_cls = call_ptr(fn_get_cls, env, clazz)
+    if act_cls != 0 {
+        u64 m_gcl = call_ptr(fn_get_mid, env, act_cls, "getClassLoader", "()Ljava/lang/ClassLoader;")
+        if m_gcl != 0 {
+            u64 cl = call_ptr(fn_call_obj_a, env, clazz, m_gcl, 0)
+            if cl != 0 {
+                u64 cl_cls = call_ptr(fn_get_cls, env, cl)
+                u64 m_lc = call_ptr(fn_get_mid, env, cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;")
+                if m_lc != 0 {
+                    u64[2] args
+                    store64(args + 0, call_ptr(fn_new_str, env, "org.heniokhos.KrMediaService"))
+                    u64 svc_cls = call_ptr(fn_call_obj_a, env, cl, m_lc, args)
+                    if svc_cls != 0 {
+                        u64[3] nm
+                        store64(nm + 0,  "nativeOnStart")
+                        store64(nm + 8,  "(Landroid/app/Service;Landroid/content/Intent;)V")
+                        store64(nm + 16, fn_addr("Java_org_heniokhos_KrMediaService_nativeOnStart"))
+                        if call_ptr(fn_reg_nat, env, svc_cls, nm, 1) == 0 {
+                            g_ams_reg_done = 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    call_ptr(fn_exc_clear, env)
+}
+
+fn ams_strcpy(u64 dst, u64 src, u64 cap) {
+    if dst == 0 || src == 0 || cap == 0 { return }
+    u64 i = 0
+    while i + 1 < cap {
+        u64 c = load8(src + i)
+        store8(dst + i, c)
+        if c == 0 { return }
+        i = i + 1
+    }
+    store8(dst + i, 0)
+}
+
+// Helper: build a PendingIntent targeting KrMediaService with int extra "cmd" = cmd_val
+fn ams_make_action_pi(u64 env, u64 service, u64 svc_cls, u64 cmd_val, u64 req_code) -> u64 {
+    u64 t = load64(env)
+    u64 fn_find_cls   = load64(t + 6 * 8)
+    u64 fn_new_obj_a  = load64(t + 30 * 8)
+    u64 fn_get_mid    = load64(t + 33 * 8)
+    u64 fn_call_obj_a = load64(t + 36 * 8)
+    u64 fn_get_smid   = load64(t + 113 * 8)
+    u64 fn_call_so_a  = load64(t + 116 * 8)
+    u64 fn_new_str    = load64(t + 167 * 8)
+
+    u64 intent_cls = call_ptr(fn_find_cls, env, "android/content/Intent")
+    if intent_cls == 0 { return 0 }
+    u64 m_init = call_ptr(fn_get_mid, env, intent_cls, "<init>", "(Landroid/content/Context;Ljava/lang/Class;)V")
+    if m_init == 0 { return 0 }
+
+    u64[4] args
+    store64(args + 0, service)
+    store64(args + 8, svc_cls)
+    u64 intent = call_ptr(fn_new_obj_a, env, intent_cls, m_init, args)
+    if intent == 0 { return 0 }
+
+    u64 m_put = call_ptr(fn_get_mid, env, intent_cls, "putExtra", "(Ljava/lang/String;I)Landroid/content/Intent;")
+    u64 k_cmd = call_ptr(fn_new_str, env, "cmd")
+    if m_put != 0 && k_cmd != 0 {
+        store64(args + 0, k_cmd)
+        store64(args + 8, cmd_val)
+        call_ptr(fn_call_obj_a, env, intent, m_put, args)
+    }
+
+    u64 pi_cls = call_ptr(fn_find_cls, env, "android/app/PendingIntent")
+    if pi_cls == 0 { return 0 }
+    u64 m_get_svc = call_ptr(fn_get_smid, env, pi_cls, "getService", "(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;")
+    if m_get_svc == 0 { return 0 }
+
+    u64 flags = 0x08000000 // FLAG_UPDATE_CURRENT
+    if g_ams_sdk >= 23 { flags = flags | 0x04000000 } // FLAG_IMMUTABLE
+    store64(args + 0, service)
+    store64(args + 8, req_code)
+    store64(args + 16, intent)
+    store64(args + 24, flags)
+    return call_ptr(fn_call_so_a, env, pi_cls, m_get_svc, args)
+}
+
+// Helper: build PendingIntent that brings SpicyRift NativeActivity back to foreground
+fn ams_make_open_pi(u64 env, u64 service) -> u64 {
+    u64 t = load64(env)
+    u64 fn_find_cls   = load64(t + 6 * 8)
+    u64 fn_new_obj_a  = load64(t + 30 * 8)
+    u64 fn_get_mid    = load64(t + 33 * 8)
+    u64 fn_call_obj_a = load64(t + 36 * 8)
+    u64 fn_get_smid   = load64(t + 113 * 8)
+    u64 fn_call_so_a  = load64(t + 116 * 8)
+
+    u64 na_cls     = call_ptr(fn_find_cls, env, "android/app/NativeActivity")
+    u64 intent_cls = call_ptr(fn_find_cls, env, "android/content/Intent")
+    u64 pi_cls     = call_ptr(fn_find_cls, env, "android/app/PendingIntent")
+    if na_cls == 0 || intent_cls == 0 || pi_cls == 0 { return 0 }
+
+    u64 m_init = call_ptr(fn_get_mid, env, intent_cls, "<init>", "(Landroid/content/Context;Ljava/lang/Class;)V")
+    u64[4] args
+    store64(args + 0, service)
+    store64(args + 8, na_cls)
+    u64 intent = call_ptr(fn_new_obj_a, env, intent_cls, m_init, args)
+    if intent == 0 { return 0 }
+
+    // FLAG_ACTIVITY_SINGLE_TOP | FLAG_ACTIVITY_CLEAR_TOP = 0x24000000
+    u64 m_sf = call_ptr(fn_get_mid, env, intent_cls, "setFlags", "(I)Landroid/content/Intent;")
+    if m_sf != 0 {
+        store64(args + 0, 0x24000000)
+        call_ptr(fn_call_obj_a, env, intent, m_sf, args)
+    }
+
+    u64 m_ga = call_ptr(fn_get_smid, env, pi_cls, "getActivity", "(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;")
+    u64 flags = 0x08000000
+    if g_ams_sdk >= 23 { flags = flags | 0x04000000 }
+    store64(args + 0, service)
+    store64(args + 8, 100)
+    store64(args + 16, intent)
+    store64(args + 24, flags)
+    return call_ptr(fn_call_so_a, env, pi_cls, m_ga, args)
+}
+
+// JNI callback invoked directly by org.heniokhos.KrMediaService.onStartCommand() on the Android Main UI thread!
+@export
+fn Java_org_heniokhos_KrMediaService_nativeOnStart(u64 env, u64 svc_cls, u64 service, u64 intent) {
+    if env == 0 || service == 0 { return }
+    u64 t = load64(env)
+    u64 fn_find_cls   = load64(t + 6 * 8)
+    u64 fn_exc_clear  = load64(t + 17 * 8)
+    u64 fn_new_obj_a  = load64(t + 30 * 8)
+    u64 fn_get_cls    = load64(t + 31 * 8)
+    u64 fn_get_mid    = load64(t + 33 * 8)
+    u64 fn_call_obj_a = load64(t + 36 * 8)
+    u64 fn_call_int_a = load64(t + 51 * 8)
+    u64 fn_call_voi_a = load64(t + 63 * 8)
+    u64 fn_new_str    = load64(t + 167 * 8)
+    u64 fn_get_utf    = load64(t + 169 * 8)
+    u64 fn_rel_utf    = load64(t + 170 * 8)
+    u64 fn_new_iarr   = load64(t + 179 * 8)
+    u64 fn_set_iarr   = load64(t + 211 * 8)
+
+    u64[4] args
+
+    if g_ams_title_buf == 0 {
+        g_ams_title_buf = malloc(256)
+        ams_strcpy(g_ams_title_buf, "SpicyRift", 250)
+    }
+
+    // 1. Parse intent extras: cmd (0=update, 1=prev, 2=play/pause, 3=next)
+    if intent != 0 {
+        u64 icls = call_ptr(fn_get_cls, env, intent)
+        if icls != 0 {
+            u64 m_gi = call_ptr(fn_get_mid, env, icls, "getIntExtra", "(Ljava/lang/String;I)I")
+            u64 k_cmd = call_ptr(fn_new_str, env, "cmd")
+            u64 cmd = 0
+            if m_gi != 0 && k_cmd != 0 {
+                store64(args + 0, k_cmd)
+                store64(args + 8, 0)
+                cmd = call_ptr(fn_call_int_a, env, intent, m_gi, args)
+            }
+            if cmd == 1 || cmd == 2 || cmd == 3 {
+                g_ams_cmd = cmd
+                if cmd == 2 { g_ams_playing = 1 - g_ams_playing }
+                else { g_ams_playing = 1 }
+            } else {
+                // cmd == 0: update title & playing state
+                u64 k_pl = call_ptr(fn_new_str, env, "playing")
+                if m_gi != 0 && k_pl != 0 {
+                    store64(args + 0, k_pl)
+                    store64(args + 8, g_ams_playing)
+                    g_ams_playing = call_ptr(fn_call_int_a, env, intent, m_gi, args)
+                }
+                u64 m_gs = call_ptr(fn_get_mid, env, icls, "getStringExtra", "(Ljava/lang/String;)Ljava/lang/String;")
+                u64 k_tt = call_ptr(fn_new_str, env, "title")
+                if m_gs != 0 && k_tt != 0 {
+                    store64(args + 0, k_tt)
+                    u64 jtitle = call_ptr(fn_call_obj_a, env, intent, m_gs, args)
+                    if jtitle != 0 {
+                        u64 utf = call_ptr(fn_get_utf, env, jtitle, 0)
+                        if utf != 0 {
+                            ams_strcpy(g_ams_title_buf, utf, 250)
+                            call_ptr(fn_rel_utf, env, jtitle, utf)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Create NotificationChannel once on Android 8+ (API >= 26)
+    u64 s_chan = call_ptr(fn_new_str, env, "spicy_media")
+    if g_ams_sdk >= 26 && g_ams_chan_done == 0 {
+        u64 nc_cls = call_ptr(fn_find_cls, env, "android/app/NotificationChannel")
+        if nc_cls != 0 {
+            u64 m_nc = call_ptr(fn_get_mid, env, nc_cls, "<init>", "(Ljava/lang/String;Ljava/lang/CharSequence;I)V")
+            u64 s_cname = call_ptr(fn_new_str, env, "SpicyRift Playback")
+            if m_nc != 0 && s_cname != 0 {
+                store64(args + 0, s_chan)
+                store64(args + 8, s_cname)
+                store64(args + 16, 2) // IMPORTANCE_LOW (silent)
+                u64 ch_obj = call_ptr(fn_new_obj_a, env, nc_cls, m_nc, args)
+                if ch_obj != 0 {
+                    u64 m_gsvc = call_ptr(fn_get_mid, env, svc_cls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;")
+                    u64 s_notif = call_ptr(fn_new_str, env, "notification")
+                    if m_gsvc != 0 && s_notif != 0 {
+                        store64(args + 0, s_notif)
+                        u64 nm = call_ptr(fn_call_obj_a, env, service, m_gsvc, args)
+                        if nm != 0 {
+                            u64 nm_cls = call_ptr(fn_get_cls, env, nm)
+                            u64 m_cnc = call_ptr(fn_get_mid, env, nm_cls, "createNotificationChannel", "(Landroid/app/NotificationChannel;)V")
+                            if m_cnc != 0 {
+                                store64(args + 0, ch_obj)
+                                call_ptr(fn_call_voi_a, env, nm, m_cnc, args)
+                                g_ams_chan_done = 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        call_ptr(fn_exc_clear, env)
+    }
+
+    // 3. Build Notification with Prev / Play-Pause / Next actions + MediaStyle
+    u64 nb_cls = call_ptr(fn_find_cls, env, "android/app/Notification$Builder")
+    if nb_cls == 0 { call_ptr(fn_exc_clear, env); return }
+
+    u64 builder = 0
+    if g_ams_sdk >= 26 {
+        u64 m_nb26 = call_ptr(fn_get_mid, env, nb_cls, "<init>", "(Landroid/content/Context;Ljava/lang/String;)V")
+        if m_nb26 != 0 {
+            store64(args + 0, service)
+            store64(args + 8, s_chan)
+            builder = call_ptr(fn_new_obj_a, env, nb_cls, m_nb26, args)
+        }
+    } else {
+        u64 m_nb21 = call_ptr(fn_get_mid, env, nb_cls, "<init>", "(Landroid/content/Context;)V")
+        if m_nb21 != 0 {
+            store64(args + 0, service)
+            builder = call_ptr(fn_new_obj_a, env, nb_cls, m_nb21, args)
+        }
+    }
+    if builder == 0 { call_ptr(fn_exc_clear, env); return }
+
+    u64 m_title = call_ptr(fn_get_mid, env, nb_cls, "setContentTitle", "(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;")
+    u64 m_text  = call_ptr(fn_get_mid, env, nb_cls, "setContentText", "(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;")
+    u64 m_icon  = call_ptr(fn_get_mid, env, nb_cls, "setSmallIcon", "(I)Landroid/app/Notification$Builder;")
+    u64 m_ong   = call_ptr(fn_get_mid, env, nb_cls, "setOngoing", "(Z)Landroid/app/Notification$Builder;")
+    u64 m_ci    = call_ptr(fn_get_mid, env, nb_cls, "setContentIntent", "(Landroid/app/PendingIntent;)Landroid/app/Notification$Builder;")
+    u64 m_act   = call_ptr(fn_get_mid, env, nb_cls, "addAction", "(ILjava/lang/CharSequence;Landroid/app/PendingIntent;)Landroid/app/Notification$Builder;")
+    u64 m_style = call_ptr(fn_get_mid, env, nb_cls, "setStyle", "(Landroid/app/Notification$Style;)Landroid/app/Notification$Builder;")
+    u64 m_build = call_ptr(fn_get_mid, env, nb_cls, "build", "()Landroid/app/Notification;")
+
+    if m_title != 0 {
+        store64(args + 0, call_ptr(fn_new_str, env, g_ams_title_buf))
+        call_ptr(fn_call_obj_a, env, builder, m_title, args)
+    }
+    if m_text != 0 {
+        u64 sub = "SpicyRift - Paused"
+        if g_ams_playing != 0 { sub = "SpicyRift - Playing" }
+        store64(args + 0, call_ptr(fn_new_str, env, sub))
+        call_ptr(fn_call_obj_a, env, builder, m_text, args)
+    }
+    if m_icon != 0 {
+        u64 ic = 0x01080024 // android.R.drawable.ic_media_play
+        if g_ams_playing != 0 { ic = 0x01080023 } // ic_media_pause
+        store64(args + 0, ic)
+        call_ptr(fn_call_obj_a, env, builder, m_icon, args)
+    }
+    if m_ong != 0 {
+        store64(args + 0, g_ams_playing)
+        call_ptr(fn_call_obj_a, env, builder, m_ong, args)
+    }
+    if m_ci != 0 {
+        u64 open_pi = ams_make_open_pi(env, service)
+        if open_pi != 0 {
+            store64(args + 0, open_pi)
+            call_ptr(fn_call_obj_a, env, builder, m_ci, args)
+        }
+    }
+    if m_act != 0 {
+        // Action 0: Prev
+        u64 pi_prev = ams_make_action_pi(env, service, svc_cls, 1, 101)
+        store64(args + 0, 0x01080025) // ic_media_previous
+        store64(args + 8, call_ptr(fn_new_str, env, "Prev"))
+        store64(args + 16, pi_prev)
+        call_ptr(fn_call_obj_a, env, builder, m_act, args)
+
+        // Action 1: Pause / Play
+        u64 pi_pp = ams_make_action_pi(env, service, svc_cls, 2, 102)
+        u64 pp_ic = 0x01080024
+        u64 pp_lb = "Play"
+        if g_ams_playing != 0 { pp_ic = 0x01080023; pp_lb = "Pause" }
+        store64(args + 0, pp_ic)
+        store64(args + 8, call_ptr(fn_new_str, env, pp_lb))
+        store64(args + 16, pi_pp)
+        call_ptr(fn_call_obj_a, env, builder, m_act, args)
+
+        // Action 2: Next
+        u64 pi_next = ams_make_action_pi(env, service, svc_cls, 3, 103)
+        store64(args + 0, 0x01080022) // ic_media_next
+        store64(args + 8, call_ptr(fn_new_str, env, "Next"))
+        store64(args + 16, pi_next)
+        call_ptr(fn_call_obj_a, env, builder, m_act, args)
+    }
+
+    // Apply Notification.MediaStyle so all 3 buttons show in compact & lockscreen view
+    if m_style != 0 {
+        u64 ms_cls = call_ptr(fn_find_cls, env, "android/app/Notification$MediaStyle")
+        if ms_cls != 0 {
+            u64 m_ms = call_ptr(fn_get_mid, env, ms_cls, "<init>", "()V")
+            if m_ms != 0 {
+                u64 ms_obj = call_ptr(fn_new_obj_a, env, ms_cls, m_ms, 0)
+                if ms_obj != 0 {
+                    u64 m_comp = call_ptr(fn_get_mid, env, ms_cls, "setShowActionsInCompactView", "([I)Landroid/app/Notification$MediaStyle;")
+                    if m_comp != 0 {
+                        u64 iarr = call_ptr(fn_new_iarr, env, 3)
+                        if iarr != 0 {
+                            u32[3] idxs
+                            store32(idxs + 0, 0); store32(idxs + 4, 1); store32(idxs + 8, 2)
+                            call_ptr(fn_set_iarr, env, iarr, 0, 3, idxs)
+                            store64(args + 0, iarr)
+                            call_ptr(fn_call_obj_a, env, ms_obj, m_comp, args)
+                        }
+                    }
+                    store64(args + 0, ms_obj)
+                    call_ptr(fn_call_obj_a, env, builder, m_style, args)
+                }
+            }
+        }
+        call_ptr(fn_exc_clear, env)
+    }
+
+    if m_build != 0 {
+        u64 notif = call_ptr(fn_call_obj_a, env, builder, m_build, 0)
+        if notif != 0 {
+            if g_ams_sdk >= 29 {
+                // Android 10-17: startForeground(id, notif, FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK = 2)
+                u64 m_sf3 = call_ptr(fn_get_mid, env, svc_cls, "startForeground", "(ILandroid/app/Notification;I)V")
+                if m_sf3 != 0 {
+                    store64(args + 0, 1)
+                    store64(args + 8, notif)
+                    store64(args + 16, 2)
+                    call_ptr(fn_call_voi_a, env, service, m_sf3, args)
+                }
+            } else {
+                u64 m_sf2 = call_ptr(fn_get_mid, env, svc_cls, "startForeground", "(ILandroid/app/Notification;)V")
+                if m_sf2 != 0 {
+                    store64(args + 0, 1)
+                    store64(args + 8, notif)
+                    call_ptr(fn_call_voi_a, env, service, m_sf2, args)
+                }
+            }
+        }
+    }
+    call_ptr(fn_exc_clear, env)
+}
+
+// Called from SpicyRift worker thread whenever track or play/pause state changes.
+// Starts (or updates) KrMediaService via startForegroundService() / startService().
+fn ams_sync_notification(u64 activity, u64 title_cstr, u64 is_playing) {
+    if activity == 0 { return }
+    g_ams_sdk = load32(activity + 48)
+    u64 vm    = load64(activity + 8)
+    u64 clazz = load64(activity + 24)
+    if vm == 0 || clazz == 0 { return }
+
+    u64 vm_tbl = load64(vm)
+    u64 fn_attach = load64(vm_tbl + 4 * 8)
+    u64 fn_detach = load64(vm_tbl + 5 * 8)
+    u64[1] env_box
+    store64(env_box, 0)
+    if call_ptr(fn_attach, vm, env_box, 0) != 0 { return }
+    u64 env = load64(env_box)
+    if env == 0 { return }
+
+    u64 t = load64(env)
+    u64 fn_find_cls   = load64(t + 6 * 8)
+    u64 fn_exc_clear  = load64(t + 17 * 8)
+    u64 fn_new_obj_a  = load64(t + 30 * 8)
+    u64 fn_get_cls    = load64(t + 31 * 8)
+    u64 fn_get_mid    = load64(t + 33 * 8)
+    u64 fn_call_obj_a = load64(t + 36 * 8)
+    u64 fn_new_str    = load64(t + 167 * 8)
+
+    u64[4] args
+    u64 act_cls    = call_ptr(fn_get_cls, env, clazz)
+    u64 intent_cls = call_ptr(fn_find_cls, env, "android/content/Intent")
+    u64 cn_cls     = call_ptr(fn_find_cls, env, "android/content/ComponentName")
+    if act_cls != 0 && intent_cls != 0 && cn_cls != 0 {
+        u64 m_i0 = call_ptr(fn_get_mid, env, intent_cls, "<init>", "()V")
+        u64 intent = 0
+        if m_i0 != 0 { intent = call_ptr(fn_new_obj_a, env, intent_cls, m_i0, 0) }
+        if intent != 0 {
+            // ComponentName(packageName, "org.heniokhos.KrMediaService")
+            u64 m_cn = call_ptr(fn_get_mid, env, cn_cls, "<init>", "(Ljava/lang/String;Ljava/lang/String;)V")
+            u64 s_pkg = call_ptr(fn_new_str, env, "org.heniokhos.spicyrift")
+            u64 s_svc = call_ptr(fn_new_str, env, "org.heniokhos.KrMediaService")
+            if m_cn != 0 && s_pkg != 0 && s_svc != 0 {
+                store64(args + 0, s_pkg)
+                store64(args + 8, s_svc)
+                u64 cn = call_ptr(fn_new_obj_a, env, cn_cls, m_cn, args)
+                u64 m_sc = call_ptr(fn_get_mid, env, intent_cls, "setComponent", "(Landroid/content/ComponentName;)Landroid/content/Intent;")
+                if cn != 0 && m_sc != 0 {
+                    store64(args + 0, cn)
+                    call_ptr(fn_call_obj_a, env, intent, m_sc, args)
+                }
+            }
+            // Extras: cmd=0, playing=is_playing, title=title_cstr
+            u64 m_pi = call_ptr(fn_get_mid, env, intent_cls, "putExtra", "(Ljava/lang/String;I)Landroid/content/Intent;")
+            if m_pi != 0 {
+                store64(args + 0, call_ptr(fn_new_str, env, "cmd"))
+                store64(args + 8, 0)
+                call_ptr(fn_call_obj_a, env, intent, m_pi, args)
+
+                store64(args + 0, call_ptr(fn_new_str, env, "playing"))
+                store64(args + 8, is_playing)
+                call_ptr(fn_call_obj_a, env, intent, m_pi, args)
+            }
+            u64 m_ps = call_ptr(fn_get_mid, env, intent_cls, "putExtra", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;")
+            if m_ps != 0 && title_cstr != 0 {
+                store64(args + 0, call_ptr(fn_new_str, env, "title"))
+                store64(args + 8, call_ptr(fn_new_str, env, title_cstr))
+                call_ptr(fn_call_obj_a, env, intent, m_ps, args)
+            }
+
+            // Start or update the foreground service
+            if g_ams_sdk >= 26 {
+                u64 m_sfs = call_ptr(fn_get_mid, env, act_cls, "startForegroundService", "(Landroid/content/Intent;)Landroid/content/ComponentName;")
+                if m_sfs != 0 {
+                    store64(args + 0, intent)
+                    call_ptr(fn_call_obj_a, env, clazz, m_sfs, args)
+                }
+            } else {
+                u64 m_ss = call_ptr(fn_get_mid, env, act_cls, "startService", "(Landroid/content/Intent;)Landroid/content/ComponentName;")
+                if m_ss != 0 {
+                    store64(args + 0, intent)
+                    call_ptr(fn_call_obj_a, env, clazz, m_ss, args)
+                }
+            }
+        }
+    }
+    call_ptr(fn_exc_clear, env)
+    call_ptr(fn_detach, vm)
+}
+
+fn ams_stop_service(u64 activity) {
+    if activity == 0 { return }
+    u64 vm    = load64(activity + 8)
+    u64 clazz = load64(activity + 24)
+    if vm == 0 || clazz == 0 { return }
+
+    u64 vm_tbl = load64(vm)
+    u64 fn_attach = load64(vm_tbl + 4 * 8)
+    u64 fn_detach = load64(vm_tbl + 5 * 8)
+    u64[1] env_box
+    store64(env_box, 0)
+    if call_ptr(fn_attach, vm, env_box, 0) != 0 { return }
+    u64 env = load64(env_box)
+    if env == 0 { return }
+
+    u64 t = load64(env)
+    u64 fn_find_cls   = load64(t + 6 * 8)
+    u64 fn_exc_clear  = load64(t + 17 * 8)
+    u64 fn_new_obj_a  = load64(t + 30 * 8)
+    u64 fn_get_cls    = load64(t + 31 * 8)
+    u64 fn_get_mid    = load64(t + 33 * 8)
+    u64 fn_call_obj_a = load64(t + 36 * 8)
+    u64 fn_call_boo_a = load64(t + 39 * 8)
+    u64 fn_new_str    = load64(t + 167 * 8)
+
+    u64[4] args
+    u64 act_cls    = call_ptr(fn_get_cls, env, clazz)
+    u64 intent_cls = call_ptr(fn_find_cls, env, "android/content/Intent")
+    u64 cn_cls     = call_ptr(fn_find_cls, env, "android/content/ComponentName")
+    if act_cls != 0 && intent_cls != 0 && cn_cls != 0 {
+        u64 m_i0 = call_ptr(fn_get_mid, env, intent_cls, "<init>", "()V")
+        u64 intent = 0
+        if m_i0 != 0 { intent = call_ptr(fn_new_obj_a, env, intent_cls, m_i0, 0) }
+        if intent != 0 {
+            u64 m_cn = call_ptr(fn_get_mid, env, cn_cls, "<init>", "(Ljava/lang/String;Ljava/lang/String;)V")
+            u64 s_pkg = call_ptr(fn_new_str, env, "org.heniokhos.spicyrift")
+            u64 s_svc = call_ptr(fn_new_str, env, "org.heniokhos.KrMediaService")
+            if m_cn != 0 && s_pkg != 0 && s_svc != 0 {
+                store64(args + 0, s_pkg)
+                store64(args + 8, s_svc)
+                u64 cn = call_ptr(fn_new_obj_a, env, cn_cls, m_cn, args)
+                u64 m_sc = call_ptr(fn_get_mid, env, intent_cls, "setComponent", "(Landroid/content/ComponentName;)Landroid/content/Intent;")
+                if cn != 0 && m_sc != 0 {
+                    store64(args + 0, cn)
+                    call_ptr(fn_call_obj_a, env, intent, m_sc, args)
+                }
+            }
+            u64 m_stop = call_ptr(fn_get_mid, env, act_cls, "stopService", "(Landroid/content/Intent;)Z")
+            if m_stop != 0 {
+                store64(args + 0, intent)
+                call_ptr(fn_call_boo_a, env, clazz, m_stop, args)
+            }
+        }
+    }
+    call_ptr(fn_exc_clear, env)
+    call_ptr(fn_detach, vm)
+}

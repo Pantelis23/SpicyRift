@@ -14,6 +14,7 @@ import "app_ui.kr"
 import "media_extras.kr"
 import "whisper_sync.kr"
 import "android_mediandk.kr"
+import "android_media_svc.kr"
 
 // ---- Public Android NDK & Bionic libc externs (resolved via .got + GLOB_DAT) ----
 extern fn __android_log_write(u64 prio, u64 tag, u64 text) -> u64
@@ -91,6 +92,7 @@ static u64 g_lrc_reload     = 0
 static u64 g_use_mdk        = 0
 static u64 g_whisper_active = 0
 static u64 g_touch_logged   = 0
+static u64 g_notif_dirty    = 0
 
 // ---- Pure-KernRift In-App File Browser state (for + ADD TRACK on Android, zero Java) ----
 static u64 g_br_open      = 0
@@ -657,6 +659,7 @@ fn sp_load_track(u64 rt) {
     g_dur_ms  = dur
     g_pos_ms  = 0
     g_playing = 1
+    g_notif_dirty = 1
     sp_aaudio_ensure(rate)
 
     kr_lyrics_clear(st)
@@ -687,10 +690,41 @@ fn spicy_audio_thread(u64 arg) -> u64 {
     while g_running != 0 {
         u64 rt = g_rt
         if rt == 0 { usleep(10000); continue }
+        u64 st = load64(rt + 0x00)
+
+        // Handle media notification controls (Prev=1, Play/Pause=2, Next=3) even in background!
+        u64 ncmd = g_ams_cmd
+        if ncmd != 0 {
+            g_ams_cmd = 0
+            if ncmd == 1 {
+                if kr_queue_count(st) > 0 { kr_queue_prev(st); g_reload_req = 1 }
+            } else if ncmd == 2 {
+                g_playing = 1 - g_playing
+                g_notif_dirty = 1
+            } else if ncmd == 3 {
+                if kr_queue_count(st) > 0 { kr_queue_next(st); g_reload_req = 1 }
+            }
+        }
+
+        // Auto-advance queue when track ends while app is in background (UI thread paused)
+        if g_track_ended != 0 && g_paused_bg != 0 {
+            g_track_ended = 0
+            if kr_queue_count(st) > 1 {
+                kr_queue_next(st)
+                g_reload_req = 1
+            }
+        }
 
         if g_reload_req != 0 {
             g_reload_req = 0
             sp_load_track(rt)
+        }
+        if g_notif_dirty != 0 {
+            g_notif_dirty = 0
+            if kr_queue_count(st) > 0 {
+                u64 ntid = kr_queue_slot_track(st, kr_queue_cur_slot(st))
+                ams_sync_notification(g_activity, kr_queue_title(st, ntid), g_playing)
+            }
         }
         if g_seek_req != 0 {
             g_seek_req = 0
@@ -711,7 +745,7 @@ fn spicy_audio_thread(u64 arg) -> u64 {
             }
         }
 
-        if g_playing == 0 || g_paused_bg != 0 || load64(rt + 0x50) == 0 {
+        if g_playing == 0 || load64(rt + 0x50) == 0 {
             g_rms_q8 = (g_rms_q8 * 210) >> 8
             kr_vis_decay(rt + 0xB00)
             usleep(16000)
@@ -793,6 +827,7 @@ fn spicy_audio_thread(u64 arg) -> u64 {
         call_ptr(g_aa_close, g_aa_stream)
         g_aa_stream = 0
     }
+    ams_stop_service(g_activity)
     mdk_close()
     free(pcm)
     return 0
@@ -1207,7 +1242,7 @@ fn spicy_apk_thread(u64 arg) -> u64 {
         kr_app_step(ui)
         u64 flags = load64(ui + 0xC0)
         if (flags & 1) != 0 { g_running = 0; break }
-        if (flags & 4) != 0 { g_playing = 1 - g_playing }
+        if (flags & 4) != 0 { g_playing = 1 - g_playing; g_notif_dirty = 1 }
         if (flags & 16) != 0 { g_reload_req = 1 }
         if (flags & 32) != 0 { g_seek_ms = load64(ui + 0xE0); g_seek_req = 1 }
         if (flags & 64) != 0 { g_volume = load64(ui + 0xE8) }
@@ -1328,6 +1363,7 @@ fn ANativeActivity_onCreate(u64 activity, u64 saved_state, u64 saved_state_size)
     g_ext_dir = load64(activity + 40)
     g_running = 1
     g_paused_bg = 0
+    ams_register_natives(activity)
 
     u64 cbs = load64(activity)
     store64(cbs + 8,  fn_addr("on_resume"))
