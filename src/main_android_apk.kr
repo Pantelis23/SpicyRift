@@ -581,64 +581,82 @@ fn sp_load_track(u64 rt) {
     u64 mp3 = kr_queue_path(st, tid)
     u64 lrc = kr_queue_lrc_path(st, tid)
 
+    // Always reset previous track's decoder state & lyrics FIRST so an open error
+    // never leaves stale lyrics or stale cur_fr >= nfr causing an infinite skip loop.
     mdk_close()
+    kr_lyrics_clear(st)
+    store64(rt + 0x50, 0)
+    store64(rt + 0x58, 0)
     g_use_mdk = 0
+    g_track_ended = 0
+    g_pos_ms = 0
+    g_dur_ms = 0
     u64 dur = 0
     u64 rate = 44100
 
     if sp_is_real_mp3_file(mp3) != 0 {
         i64 fd = open(mp3, 0, 0)
-        if fd < 0 { return }
+        if fd < 0 {
+            sp_log("Failed to open MP3 file:")
+            sp_log(mp3)
+            g_playing = 0
+            g_notif_dirty = 1
+            return
+        }
         i64 sz_i = lseek(fd, 0, 2)
         lseek(fd, 0, 0)
-        if sz_i <= 16 || sz_i > 64 * 1024 * 1024 { close(fd); return }
-        u64 sz = sz_i
-        u64 buf = malloc(sz)
-        if buf == 0 { close(fd); return }
-        sp_read_all(fd, buf, sz)
-        close(fd)
+        if sz_i <= 16 || sz_i > 64 * 1024 * 1024 {
+            close(fd)
+            g_use_mdk = 1
+        } else {
+            u64 sz = sz_i
+            u64 buf = malloc(sz)
+            if buf == 0 { close(fd); g_playing = 0; g_notif_dirty = 1; return }
+            sp_read_all(fd, buf, sz)
+            close(fd)
 
-        u64 offs = load64(rt + 0x48)
-        u64 off = 0
-        if sz >= 10 && load8(buf) == 73 && load8(buf + 1) == 68 && load8(buf + 2) == 51 {
-            off = 10 + ((load8(buf + 6) & 0x7F) << 21) + ((load8(buf + 7) & 0x7F) << 14) +
-                  ((load8(buf + 8) & 0x7F) << 7) + (load8(buf + 9) & 0x7F)
-        }
-        u64 n = 0
-        while off + 4 <= sz && n < 65536 {
-            if load8(buf + off) == 0xFF && (load8(buf + off + 1) & 0xE0) == 0xE0 {
-                u64 b1 = load8(buf + off + 1)
-                u64 b2 = load8(buf + off + 2)
-                u64 br = sp_mp3_br((b2 >> 4) & 15)
-                u64 sr = sp_mp3_sr((b2 >> 2) & 3)
-                u64 pad = (b2 >> 1) & 1
-                if ((b1 >> 3) & 3) == 3 && ((b1 >> 1) & 3) == 1 && br > 0 && sr > 0 {
-                    u64 fbytes = (144000 * br) / sr + pad
-                    if off + fbytes <= sz {
-                        if n == 0 { rate = sr }
-                        store32(offs + n * 4, off)
-                        n = n + 1
-                        off = off + fbytes
-                        continue
+            u64 offs = load64(rt + 0x48)
+            u64 off = 0
+            if sz >= 10 && load8(buf) == 73 && load8(buf + 1) == 68 && load8(buf + 2) == 51 {
+                off = 10 + ((load8(buf + 6) & 0x7F) << 21) + ((load8(buf + 7) & 0x7F) << 14) +
+                      ((load8(buf + 8) & 0x7F) << 7) + (load8(buf + 9) & 0x7F)
+            }
+            u64 n = 0
+            while off + 4 <= sz && n < 65536 {
+                if load8(buf + off) == 0xFF && (load8(buf + off + 1) & 0xE0) == 0xE0 {
+                    u64 b1 = load8(buf + off + 1)
+                    u64 b2 = load8(buf + off + 2)
+                    u64 br = sp_mp3_br((b2 >> 4) & 15)
+                    u64 sr = sp_mp3_sr((b2 >> 2) & 3)
+                    u64 pad = (b2 >> 1) & 1
+                    if ((b1 >> 3) & 3) == 3 && ((b1 >> 1) & 3) == 1 && br > 0 && sr > 0 {
+                        u64 fbytes = (144000 * br) / sr + pad
+                        if off + fbytes <= sz {
+                            if n == 0 { rate = sr }
+                            store32(offs + n * 4, off)
+                            n = n + 1
+                            off = off + fbytes
+                            continue
+                        }
                     }
                 }
+                off = off + 1
             }
-            off = off + 1
-        }
-        if n >= 40 {
-            u64 old = load64(rt + 0x38)
-            if old != 0 { free(old) }
-            store64(rt + 0x38, buf)
-            store64(rt + 0x40, sz)
-            store64(rt + 0x50, n)
-            store64(rt + 0x58, 0)
-            store64(rt + 0x60, rate)
-            dur = (n * 1152 * 1000) / rate
-            store64(rt + 0x68, dur)
-            kr_mp3_init(load64(rt + 0x20))
-        } else {
-            free(buf)
-            g_use_mdk = 1
+            if n >= 40 {
+                u64 old = load64(rt + 0x38)
+                if old != 0 { free(old) }
+                store64(rt + 0x38, buf)
+                store64(rt + 0x40, sz)
+                store64(rt + 0x50, n)
+                store64(rt + 0x58, 0)
+                store64(rt + 0x60, rate)
+                dur = (n * 1152 * 1000) / rate
+                store64(rt + 0x68, dur)
+                kr_mp3_init(load64(rt + 0x20))
+            } else {
+                free(buf)
+                g_use_mdk = 1
+            }
         }
     } else {
         g_use_mdk = 1
@@ -648,12 +666,16 @@ fn sp_load_track(u64 rt) {
         u64[3] minfo
         if mdk_open(mp3, minfo) == 0 {
             g_use_mdk = 0
-            sp_log("AMediaCodec failed to open audio file")
+            g_playing = 0
+            g_notif_dirty = 1
+            sp_log("AMediaCodec failed to open audio file:")
+            sp_log(mp3)
             return
         }
         rate = load64(minfo + 0)
         dur  = load64(minfo + 16)
         store64(rt + 0x50, 1)
+        store64(rt + 0x58, 0)
         store64(rt + 0x60, rate)
         store64(rt + 0x68, dur)
         sp_log("Opened audio via Android AMediaCodec (M4A/AAC/OPUS/FLAC)!")
