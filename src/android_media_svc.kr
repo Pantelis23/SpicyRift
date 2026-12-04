@@ -6,10 +6,13 @@
 // Android 13-17's full SystemUI Media Player card with live scrubbing, procedural
 // SpicyRift album art, Bluetooth/headset media keys, and runtime permission prompts.
 
-static u64 g_ams_cmd       = 0 // 1=Prev, 2=Toggle, 3=Next, 4=SeekTo, 5=Play, 6=Pause
+static u64 g_ams_cmd       = 0 // 1=Prev, 2=Toggle, 3=Next, 4=SeekTo, 5=Play, 6=Pause, 7=FocusChange
 static u64 g_ams_seek_ms   = 0
+static i64 g_ams_focus_val = 0
 static u64 g_ams_sdk       = 24
 static u64 g_ams_title_buf = 0 // 256B
+static u64 g_ams_path_buf  = 0 // 512B current track path for ID3v2 APIC extraction
+static u64 g_ams_art_path  = 0 // 512B last path whose APIC art was parsed
 static u64 g_ams_playing   = 1
 static u64 g_ams_pos_ms    = 0
 static u64 g_ams_dur_ms    = 0
@@ -17,7 +20,12 @@ static u64 g_ams_chan_done = 0
 static u64 g_ams_reg_done  = 0
 static u64 g_ams_session   = 0 // GlobalRef<android.media.session.MediaSession>
 static u64 g_ams_token     = 0 // GlobalRef<android.media.session.MediaSession$Token>
-static u64 g_ams_art_bmp   = 0 // GlobalRef<android.graphics.Bitmap> (256x256 artwork)
+static u64 g_ams_art_bmp   = 0 // GlobalRef<android.graphics.Bitmap> (default icon.png)
+static u64 g_ams_track_bmp = 0 // GlobalRef<android.graphics.Bitmap> (per-track ID3v2 APIC)
+static u64 g_ams_wakelock  = 0 // GlobalRef<android.os.PowerManager$WakeLock>
+static u64 g_ams_wl_held   = 0
+static u64 g_ams_audio_rx  = 0 // GlobalRef<org.heniokhos.KrAudioReceiver>
+static u64 g_ams_has_focus = 0
 
 // Register KrMediaService native methods via JNI RegisterNatives on PathClassLoader.
 fn ams_register_natives(u64 activity) {
@@ -147,6 +155,274 @@ fn ams_strcpy(u64 dst, u64 src, u64 cap) {
         i = i + 1
     }
     store8(dst + i, 0)
+}
+
+fn ams_streq(u64 a, u64 b) -> u64 {
+    if a == 0 || b == 0 { return 0 }
+    u64 i = 0
+    while 1 == 1 {
+        u64 ca = load8(a + i)
+        u64 cb = load8(b + i)
+        if ca != cb { return 0 }
+        if ca == 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// Extract embedded ID3v2.3 / ID3v2.4 APIC (JPEG/PNG) album art from current MP3 track.
+// Returns per-track Bitmap GlobalRef if present, else falls back to ams_ensure_artwork().
+fn ams_get_track_artwork(u64 env, u64 service, u64 svc_cls) -> u64 {
+    u64 def_bmp = ams_ensure_artwork(env, service, svc_cls)
+    if g_ams_path_buf == 0 || load8(g_ams_path_buf) == 0 { return def_bmp }
+    if g_ams_art_path == 0 {
+        g_ams_art_path = malloc(512)
+        if g_ams_art_path == 0 { return def_bmp }
+        store8(g_ams_art_path, 0)
+    }
+    if ams_streq(g_ams_path_buf, g_ams_art_path) != 0 {
+        if g_ams_track_bmp != 0 { return g_ams_track_bmp }
+        return def_bmp
+    }
+    ams_strcpy(g_ams_art_path, g_ams_path_buf, 510)
+
+    u64 t = load64(env)
+    u64 fn_find_cls  = load64(t + 6 * 8)
+    u64 fn_exc_clear = load64(t + 17 * 8)
+    u64 fn_new_gref  = load64(t + 21 * 8)
+    u64 fn_del_gref  = load64(t + 22 * 8)
+    u64 fn_get_smid  = load64(t + 113 * 8)
+    u64 fn_call_so_a = load64(t + 116 * 8)
+    u64 fn_new_barr  = load64(t + 176 * 8)
+    u64 fn_set_barr  = load64(t + 208 * 8)
+
+    if g_ams_track_bmp != 0 {
+        call_ptr(fn_del_gref, env, g_ams_track_bmp)
+        g_ams_track_bmp = 0
+    }
+
+    i64 fd = open(g_ams_path_buf, 0, 0)
+    if fd < 0 { return def_bmp }
+    u8[10] hdr
+    if read(fd, hdr, 10) != 10 { close(fd); return def_bmp }
+    if load8(hdr + 0) != 73 || load8(hdr + 1) != 68 || load8(hdr + 2) != 51 {
+        close(fd)
+        return def_bmp
+    }
+    u64 ver = load8(hdr + 3) // 3 = ID3v2.3, 4 = ID3v2.4
+    if ver != 3 && ver != 4 { close(fd); return def_bmp }
+    u64 tag_sz = ((load8(hdr + 6) & 0x7F) << 21) | ((load8(hdr + 7) & 0x7F) << 14) |
+                 ((load8(hdr + 8) & 0x7F) << 7)  | (load8(hdr + 9) & 0x7F)
+    if tag_sz < 20 || tag_sz > 2 * 1024 * 1024 { close(fd); return def_bmp }
+
+    u64 buf = malloc(tag_sz)
+    if buf == 0 { close(fd); return def_bmp }
+    u64 got = 0
+    while got < tag_sz {
+        i64 r = read(fd, buf + got, tag_sz - got)
+        if r <= 0 { break }
+        got = got + r
+    }
+    close(fd)
+
+    u64 off = 0
+    while off + 10 < got {
+        u64 b0 = load8(buf + off)
+        if b0 == 0 { break } // padding
+        u64 fsz = 0
+        if ver == 4 {
+            fsz = ((load8(buf + off + 4) & 0x7F) << 21) | ((load8(buf + off + 5) & 0x7F) << 14) |
+                  ((load8(buf + off + 6) & 0x7F) << 7)  | (load8(buf + off + 7) & 0x7F)
+        } else {
+            fsz = (load8(buf + off + 4) << 24) | (load8(buf + off + 5) << 16) |
+                  (load8(buf + off + 6) << 8)  | load8(buf + off + 7)
+        }
+        if fsz == 0 || off + 10 + fsz > got { break }
+        // Check for "APIC"
+        if b0 == 65 && load8(buf + off + 1) == 80 && load8(buf + off + 2) == 73 && load8(buf + off + 3) == 67 {
+            u64 p = off + 10
+            u64 pend = p + fsz
+            u64 enc = load8(buf + p)
+            p = p + 1
+            // Skip NUL-terminated MIME string
+            while p < pend && load8(buf + p) != 0 { p = p + 1 }
+            p = p + 2 // skip NUL + picture type byte
+            // Skip description (UTF-16 uses double-NUL, ISO-8859-1/UTF-8 uses single NUL)
+            if enc == 1 || enc == 2 {
+                while p + 1 < pend {
+                    if load8(buf + p) == 0 && load8(buf + p + 1) == 0 { p = p + 2; break }
+                    p = p + 2
+                }
+            } else {
+                while p < pend && load8(buf + p) != 0 { p = p + 1 }
+                p = p + 1
+            }
+            if p + 8 < pend {
+                u64 ilen = pend - p
+                u64 bf_cls = call_ptr(fn_find_cls, env, "android/graphics/BitmapFactory")
+                if bf_cls != 0 {
+                    u64 m_dba = call_ptr(fn_get_smid, env, bf_cls, "decodeByteArray", "([BII)Landroid/graphics/Bitmap;")
+                    u64 barr = call_ptr(fn_new_barr, env, ilen)
+                    if m_dba != 0 && barr != 0 {
+                        call_ptr(fn_set_barr, env, barr, 0, ilen, buf + p)
+                        u64[4] args
+                        store64(args + 0, barr)
+                        store64(args + 8, 0)
+                        store64(args + 16, ilen)
+                        u64 bmp = call_ptr(fn_call_so_a, env, bf_cls, m_dba, args)
+                        if bmp != 0 {
+                            g_ams_track_bmp = call_ptr(fn_new_gref, env, bmp)
+                        }
+                    }
+                }
+                call_ptr(fn_exc_clear, env)
+            }
+            break
+        }
+        off = off + 10 + fsz
+    }
+    free(buf)
+    if g_ams_track_bmp != 0 { return g_ams_track_bmp }
+    return def_bmp
+}
+
+// Acquire/release PARTIAL_WAKE_LOCK while playing so screen-off Doze never starves AAudio.
+fn ams_sync_wakelock(u64 env, u64 service, u64 svc_cls, u64 is_playing) {
+    u64 t = load64(env)
+    u64 fn_exc_clear  = load64(t + 17 * 8)
+    u64 fn_new_gref   = load64(t + 21 * 8)
+    u64 fn_get_cls    = load64(t + 31 * 8)
+    u64 fn_get_mid    = load64(t + 33 * 8)
+    u64 fn_call_obj_a = load64(t + 36 * 8)
+    u64 fn_call_voi_a = load64(t + 63 * 8)
+    u64 fn_new_str    = load64(t + 167 * 8)
+
+    u64[2] args
+    if g_ams_wakelock == 0 && is_playing != 0 {
+        u64 m_gsvc = call_ptr(fn_get_mid, env, svc_cls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;")
+        if m_gsvc != 0 {
+            store64(args + 0, call_ptr(fn_new_str, env, "power"))
+            u64 pm = call_ptr(fn_call_obj_a, env, service, m_gsvc, args)
+            if pm != 0 {
+                u64 pm_cls = call_ptr(fn_get_cls, env, pm)
+                u64 m_nwl = call_ptr(fn_get_mid, env, pm_cls, "newWakeLock", "(ILjava/lang/String;)Landroid/os/PowerManager$WakeLock;")
+                if m_nwl != 0 {
+                    store64(args + 0, 1) // PARTIAL_WAKE_LOCK
+                    store64(args + 8, call_ptr(fn_new_str, env, "SpicyRift:Playback"))
+                    u64 wl = call_ptr(fn_call_obj_a, env, pm, m_nwl, args)
+                    if wl != 0 { g_ams_wakelock = call_ptr(fn_new_gref, env, wl) }
+                }
+            }
+        }
+        call_ptr(fn_exc_clear, env)
+    }
+    if g_ams_wakelock != 0 {
+        u64 wl_cls = call_ptr(fn_get_cls, env, g_ams_wakelock)
+        if is_playing != 0 && g_ams_wl_held == 0 {
+            u64 m_acq = call_ptr(fn_get_mid, env, wl_cls, "acquire", "()V")
+            if m_acq != 0 { call_ptr(fn_call_voi_a, env, g_ams_wakelock, m_acq, 0); g_ams_wl_held = 1 }
+        } else if is_playing == 0 && g_ams_wl_held != 0 {
+            u64 m_rel = call_ptr(fn_get_mid, env, wl_cls, "release", "()V")
+            if m_rel != 0 { call_ptr(fn_call_voi_a, env, g_ams_wakelock, m_rel, 0); g_ams_wl_held = 0 }
+        }
+        call_ptr(fn_exc_clear, env)
+    }
+}
+
+// Register BecomingNoisy receiver + request/abandon AudioFocus via KrAudioReceiver.
+fn ams_sync_audio_focus(u64 env, u64 service, u64 svc_cls, u64 is_playing) {
+    u64 t = load64(env)
+    u64 fn_find_cls   = load64(t + 6 * 8)
+    u64 fn_exc_clear  = load64(t + 17 * 8)
+    u64 fn_new_gref   = load64(t + 21 * 8)
+    u64 fn_new_obj_a  = load64(t + 30 * 8)
+    u64 fn_get_cls    = load64(t + 31 * 8)
+    u64 fn_get_mid    = load64(t + 33 * 8)
+    u64 fn_call_obj_a = load64(t + 36 * 8)
+    u64 fn_call_int_a = load64(t + 51 * 8)
+    u64 fn_new_str    = load64(t + 167 * 8)
+
+    u64[4] args
+    if g_ams_audio_rx == 0 {
+        u64 m_gcl = call_ptr(fn_get_mid, env, svc_cls, "getClassLoader", "()Ljava/lang/ClassLoader;")
+        if m_gcl != 0 {
+            u64 cl = call_ptr(fn_call_obj_a, env, service, m_gcl, 0)
+            if cl != 0 {
+                u64 cl_cls = call_ptr(fn_get_cls, env, cl)
+                u64 m_lc = call_ptr(fn_get_mid, env, cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;")
+                if m_lc != 0 {
+                    store64(args + 0, call_ptr(fn_new_str, env, "org.heniokhos.KrAudioReceiver"))
+                    u64 rx_cls = call_ptr(fn_call_obj_a, env, cl, m_lc, args)
+                    if rx_cls != 0 {
+                        u64 m_rx0 = call_ptr(fn_get_mid, env, rx_cls, "<init>", "()V")
+                        if m_rx0 != 0 {
+                            u64 rx = call_ptr(fn_new_obj_a, env, rx_cls, m_rx0, 0)
+                            if rx != 0 {
+                                g_ams_audio_rx = call_ptr(fn_new_gref, env, rx)
+                                // Register ACTION_AUDIO_BECOMING_NOISY receiver
+                                u64 if_cls = call_ptr(fn_find_cls, env, "android/content/IntentFilter")
+                                if if_cls != 0 {
+                                    u64 m_if = call_ptr(fn_get_mid, env, if_cls, "<init>", "(Ljava/lang/String;)V")
+                                    if m_if != 0 {
+                                        store64(args + 0, call_ptr(fn_new_str, env, "android.media.AUDIO_BECOMING_NOISY"))
+                                        u64 flt = call_ptr(fn_new_obj_a, env, if_cls, m_if, args)
+                                        if flt != 0 {
+                                            if g_ams_sdk >= 33 {
+                                                u64 m_rr3 = call_ptr(fn_get_mid, env, svc_cls, "registerReceiver", "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;I)Landroid/content/Intent;")
+                                                if m_rr3 != 0 {
+                                                    store64(args + 0, g_ams_audio_rx)
+                                                    store64(args + 8, flt)
+                                                    store64(args + 16, 4) // RECEIVER_NOT_EXPORTED
+                                                    call_ptr(fn_call_obj_a, env, service, m_rr3, args)
+                                                }
+                                            } else {
+                                                u64 m_rr2 = call_ptr(fn_get_mid, env, svc_cls, "registerReceiver", "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;")
+                                                if m_rr2 != 0 {
+                                                    store64(args + 0, g_ams_audio_rx)
+                                                    store64(args + 8, flt)
+                                                    call_ptr(fn_call_obj_a, env, service, m_rr2, args)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        call_ptr(fn_exc_clear, env)
+    }
+
+    if g_ams_audio_rx != 0 {
+        u64 m_gsvc = call_ptr(fn_get_mid, env, svc_cls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;")
+        if m_gsvc != 0 {
+            store64(args + 0, call_ptr(fn_new_str, env, "audio"))
+            u64 am = call_ptr(fn_call_obj_a, env, service, m_gsvc, args)
+            if am != 0 {
+                u64 am_cls = call_ptr(fn_get_cls, env, am)
+                if is_playing != 0 && g_ams_has_focus == 0 {
+                    u64 m_raf = call_ptr(fn_get_mid, env, am_cls, "requestAudioFocus", "(Landroid/media/AudioManager$OnAudioFocusChangeListener;II)I")
+                    if m_raf != 0 {
+                        store64(args + 0, g_ams_audio_rx)
+                        store64(args + 8, 3) // STREAM_MUSIC
+                        store64(args + 16, 1) // AUDIOFOCUS_GAIN
+                        call_ptr(fn_call_int_a, env, am, m_raf, args)
+                        g_ams_has_focus = 1
+                    }
+                } else if is_playing == 0 && g_ams_has_focus != 0 {
+                    u64 m_aaf = call_ptr(fn_get_mid, env, am_cls, "abandonAudioFocus", "(Landroid/media/AudioManager$OnAudioFocusChangeListener;)I")
+                    if m_aaf != 0 {
+                        store64(args + 0, g_ams_audio_rx)
+                        call_ptr(fn_call_int_a, env, am, m_aaf, args)
+                        g_ams_has_focus = 0
+                    }
+                }
+            }
+        }
+        call_ptr(fn_exc_clear, env)
+    }
 }
 
 // Load high-res SpicyRift icon (0x7f020000) via BitmapFactory.decodeResource for the
@@ -338,7 +614,7 @@ fn ams_update_media_session(u64 env, u64 service, u64 svc_cls) {
                 store64(args + 8, g_ams_dur_ms)
                 call_ptr(fn_call_obj_a, env, mmb, m_pl, args)
             }
-            u64 art = ams_ensure_artwork(env, service, svc_cls)
+            u64 art = ams_get_track_artwork(env, service, svc_cls)
             u64 m_pb = call_ptr(fn_get_mid, env, mmb_cls, "putBitmap", "(Ljava/lang/String;Landroid/graphics/Bitmap;)Landroid/media/MediaMetadata$Builder;")
             if m_pb != 0 && art != 0 {
                 store64(args + 0, call_ptr(fn_new_str, env, "android.media.metadata.ALBUM_ART"))
@@ -481,13 +757,16 @@ fn ams_make_open_pi(u64 env, u64 service) -> u64 {
     return call_ptr(fn_call_so_a, env, pi_cls, m_ga, args)
 }
 
-// JNI callback invoked by KrMediaCallback (Bluetooth / headset / SystemUI seekbar / lockscreen)
+// JNI callback invoked by KrMediaCallback & KrAudioReceiver
 @export
 fn Java_org_heniokhos_KrMediaService_nativeOnMediaCmd(u64 env, u64 cls, u64 cmd, u64 arg) {
     u64 c = cmd & 0xFFFFFFFF
     if c == 4 {
         g_ams_seek_ms = arg
         g_ams_cmd = 4
+    } else if c == 7 {
+        g_ams_focus_val = arg
+        g_ams_cmd = 7
     } else if c == 1 || c == 2 || c == 3 || c == 5 || c == 6 {
         g_ams_cmd = c
     }
@@ -559,7 +838,9 @@ fn Java_org_heniokhos_KrMediaService_nativeOnStart(u64 env, u64 svc_cls, u64 ser
         }
     }
 
-    // 2. Sync MediaSession (Metadata + PlaybackState + Artwork + Bluetooth/Headset Callback)
+    // 2. Sync WakeLock, AudioFocus/BecomingNoisy, and MediaSession
+    ams_sync_wakelock(env, service, svc_cls, g_ams_playing)
+    ams_sync_audio_focus(env, service, svc_cls, g_ams_playing)
     ams_update_media_session(env, service, svc_cls)
 
     // 3. Create NotificationChannel once on Android 8+ (API >= 26)
@@ -645,8 +926,10 @@ fn Java_org_heniokhos_KrMediaService_nativeOnStart(u64 env, u64 svc_cls, u64 ser
         store64(args + 0, ic)
         call_ptr(fn_call_obj_a, env, builder, m_icon, args)
     }
-    if m_licon != 0 && g_ams_art_bmp != 0 {
-        store64(args + 0, g_ams_art_bmp)
+    u64 cur_art = g_ams_art_bmp
+    if g_ams_track_bmp != 0 { cur_art = g_ams_track_bmp }
+    if m_licon != 0 && cur_art != 0 {
+        store64(args + 0, cur_art)
         call_ptr(fn_call_obj_a, env, builder, m_licon, args)
     }
     if m_col != 0 {
@@ -761,8 +1044,10 @@ fn Java_org_heniokhos_KrMediaService_nativeOnStart(u64 env, u64 svc_cls, u64 ser
 }
 
 // Called from SpicyRift audio thread whenever track, play/pause, or seek state changes.
-fn ams_sync_notification(u64 activity, u64 title_cstr, u64 is_playing, u64 pos_ms, u64 dur_ms) {
+fn ams_sync_notification(u64 activity, u64 title_cstr, u64 path_cstr, u64 is_playing, u64 pos_ms, u64 dur_ms) {
     if activity == 0 { return }
+    if g_ams_path_buf == 0 { g_ams_path_buf = malloc(512) }
+    if g_ams_path_buf != 0 && path_cstr != 0 { ams_strcpy(g_ams_path_buf, path_cstr, 510) }
     g_ams_sdk    = load32(activity + 48)
     g_ams_pos_ms = pos_ms
     g_ams_dur_ms = dur_ms
@@ -872,6 +1157,12 @@ fn ams_stop_service(u64 activity) {
     u64 fn_call_voi_a = load64(t + 63 * 8)
     u64 fn_new_str    = load64(t + 167 * 8)
 
+    if g_ams_wakelock != 0 && g_ams_wl_held != 0 {
+        u64 wl_cls = call_ptr(fn_get_cls, env, g_ams_wakelock)
+        u64 m_rel_wl = call_ptr(fn_get_mid, env, wl_cls, "release", "()V")
+        if m_rel_wl != 0 { call_ptr(fn_call_voi_a, env, g_ams_wakelock, m_rel_wl, 0) }
+        g_ams_wl_held = 0
+    }
     if g_ams_session != 0 {
         u64 ms_cls = call_ptr(fn_find_cls, env, "android/media/session/MediaSession")
         if ms_cls != 0 {
