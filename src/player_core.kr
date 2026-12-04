@@ -6,9 +6,7 @@
 //   - LRC [mm:ss.xx] & plain-text auto-timed lyrics parser
 //   - Smooth scroll interpolation (16.16 fixed-point) & Spicy-Lyrics palette crossfade
 
-import "font_data_16.kr"
 import "font_data_24.kr"
-import "font_data_32.kr"
 
 // ---------------------------------------------------------------------------
 // State Arena Layout (within caller-owned 256 KiB RW buffer `st`)
@@ -143,9 +141,7 @@ fn kr_font_blob(u64 px) -> u64 {
 
 @export
 fn kr_font_len(u64 px) -> u64 {
-    if px <= 16 { return FD16_LEN }
-    if px <= 24 { return FD24_LEN }
-    return FD32_LEN
+    return FD24_LEN
 }
 
 // ---------------------------------------------------------------------------
