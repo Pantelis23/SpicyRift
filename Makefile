@@ -15,7 +15,7 @@ $(TARGET): $(SRCS)
 win: $(WIN_EXE)
 
 $(WIN_EXE): $(SRCS)
-	$(KRC) --arch=x86_64 --target=windows --emit=pe src/main_win.kr -o $(WIN_EXE)
+	$(KRC) --arch=x86_64 --target=windows --emit=pe --minimal-imports src/main_win.kr -o $(WIN_EXE)
 
 fat: $(FAT_BIN)
 
