@@ -277,6 +277,18 @@ fn rt_load_current_track(u64 rt) {
     u64 lrc_path = kr_queue_lrc_path(st, tid)
 
     // Open & read MP3 file
+    // Reset lyrics & active stream state before open so a missing/moved file
+    // stops cleanly instead of leaving stale lyrics and cur_fr >= nfr looping forever.
+    kr_lyrics_clear(st)
+    kr_lock(rt + 0x28)
+    store64(rt + 0x08, 0)
+    store64(rt + 0x80, 0)
+    store64(rt + 0x88, 0)
+    store64(rt + 0x98, 0)
+    store64(rt + 0xA0, 0)
+    store64(rt + 0xA8, 0)
+    kr_unlock(rt + 0x28)
+
     i64 fd = syscall_raw(2, mp3_path, 0, 0, 0, 0, 0)
     if fd < 0 { return }
     u64 sbuf = rt + 0x440
