@@ -903,7 +903,11 @@ fn Java_org_heniokhos_KrMediaService_nativeOnStart(u64 env, u64 svc_cls, u64 ser
     u64 m_icon  = call_ptr(fn_get_mid, env, nb_cls, "setSmallIcon", "(I)Landroid/app/Notification$Builder;")
     u64 m_licon = call_ptr(fn_get_mid, env, nb_cls, "setLargeIcon", "(Landroid/graphics/Bitmap;)Landroid/app/Notification$Builder;")
     u64 m_col   = call_ptr(fn_get_mid, env, nb_cls, "setColor", "(I)Landroid/app/Notification$Builder;")
-    u64 m_colz  = call_ptr(fn_get_mid, env, nb_cls, "setColorized", "(Z)Landroid/app/Notification$Builder;")
+    u64 m_colz  = 0
+    if g_ams_sdk >= 26 {
+        m_colz = call_ptr(fn_get_mid, env, nb_cls, "setColorized", "(Z)Landroid/app/Notification$Builder;")
+        if m_colz == 0 { call_ptr(fn_exc_clear, env) }
+    }
     u64 m_vis   = call_ptr(fn_get_mid, env, nb_cls, "setVisibility", "(I)Landroid/app/Notification$Builder;")
     u64 m_swhen = call_ptr(fn_get_mid, env, nb_cls, "setShowWhen", "(Z)Landroid/app/Notification$Builder;")
     u64 m_ong   = call_ptr(fn_get_mid, env, nb_cls, "setOngoing", "(Z)Landroid/app/Notification$Builder;")
