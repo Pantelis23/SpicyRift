@@ -25,7 +25,7 @@ $(FAT_BIN): $(SRCS)
 apk: $(APK_OUT)
 
 $(APK_OUT): $(SRCS) assets/icon.png
-	$(KRC) --emit=apk --arch=arm64 --target=android --apk-min-sdk=21 \
+	$(KRC) --emit=apk --arch=arm64 --target=android --apk-min-sdk=21 --apk-v1 \
 		--apk-pkg=org.heniokhos.spicyrift \
 		--apk-label=SpicyRift \
 		--apk-version-code=15 \
