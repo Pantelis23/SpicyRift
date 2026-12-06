@@ -129,6 +129,8 @@ static u64 g_at_m_write   = 0
 static u64 g_at_m_stop    = 0
 static u64 g_at_m_rel     = 0
 static u64 g_at_rate      = 0
+static u64 g_win_cfg      = 0
+static u64 g_sp_started   = 0
 
 fn sp_log(u64 msg) {
     __android_log_write(4, "SpicyRift", msg)
@@ -1300,7 +1302,8 @@ fn spicy_apk_thread(u64 arg) -> u64 {
     u64 mp3dec = sp_alloc_zero(131072)
     u64 offs   = sp_alloc_zero(262144)
     u64 rt     = sp_alloc_zero(4096)
-    u64 sw_fb  = sp_alloc_zero(1280 * 1600 * 4)
+    u64 sw_fb_cap = 1600 * 1600 * 4
+    u64 sw_fb  = sp_alloc_zero(sw_fb_cap)
 
     store64(rt + 0x00, st)
     store64(rt + 0x20, mp3dec)
@@ -1351,37 +1354,11 @@ fn spicy_apk_thread(u64 arg) -> u64 {
             continue
         }
 
-        if g_win_gen != configured_gen {
-            u64 pw = ANativeWindow_getWidth(win)
-            u64 ph = ANativeWindow_getHeight(win)
-            if pw < 320 { pw = 720 }
-            if ph < 320 { ph = 1280 }
-            g_phys_w = pw
-            g_phys_h = ph
-
-            // Match device aspect ratio cleanly (sharp on phones AND Z Fold 5 inner screen)
-            u64 bw = 720
-            if pw * 4 > ph * 3 { bw = 960 } // wide / unfolded tablet screen
-            u64 bh = (bw * ph) / pw
-            if bh < 640  { bh = 640 }
-            if bh > 1560 { bh = 1560 }
-            g_buf_w = bw
-            g_buf_h = bh
-            if g_fullscreen != 0 {
-                g_pad_top = 12
-                g_pad_bot = 12
-            } else {
-                g_pad_top = 72
-                g_pad_bot = 72
-            }
-            g_ui_w = bw
-            g_ui_h = bh - g_pad_top - g_pad_bot
-            store64(ui + 0x20, g_ui_w)
-            store64(ui + 0x28, g_ui_h)
-
-            ANativeWindow_setBuffersGeometry(win, g_buf_w, g_buf_h, 1)
-            configured_gen = g_win_gen
-            sp_log("ANativeWindow configured to native aspect ratio + safe insets")
+        // Configure pixel format ONCE per ANativeWindow (0, 0 = native surface size;
+        // never triggers a setBuffersGeometry -> onNativeWindowResized loop!)
+        if win != g_win_cfg {
+            ANativeWindow_setBuffersGeometry(win, 0, 0, 1)
+            g_win_cfg = win
         }
 
         if g_rescan_req != 0 {
@@ -1454,53 +1431,108 @@ fn spicy_apk_thread(u64 arg) -> u64 {
         }
         if (flags & 512) != 0 { sp_browser_open() }
 
-        kr_app_render(ui)
-        if g_whisper_active != 0 && g_br_open == 0 {
-            ui_rect_a(ui, 16, 14, 210, 32, (220 << 24) | 0x4A2E08)
-            ui_text(ui, load64(ui + 0x30), 28, 22, (220 << 32) | (255 << 24) | 0xF5BE2D, "WHISPER SYNCING...")
-        }
-        if g_br_open != 0 { sp_browser_render(ui) }
-
-        // Blit sw_fb -> ANativeWindow RGBA_8888 with top/bottom safe-area bars
+        // Lock ANativeWindow first so logical UI size ALWAYS matches live surface (bw, bh)!
         u8[48] nbuf
         if ANativeWindow_lock(win, nbuf, 0) == 0 {
             u64 bw = load32(nbuf + 0)
             u64 bh = load32(nbuf + 4)
             u64 bstride = load32(nbuf + 8)
             u64 bbits = load64(nbuf + 16)
-            u64 bg_px = 0xFF140A0A // dark indigo/obsidian safe-area fill
-
-            // Top safe-area inset
-            u64 y = 0
-            while y < g_pad_top && y < bh {
-                u64 drow = bbits + y * bstride * 4
-                u64 x = 0
-                while x < bw { store32(drow + x * 4, bg_px); x = x + 1 }
-                y = y + 1
-            }
-            // Main UI canvas (R <-> B swap from ARGB to RGBA)
-            u64 cw = g_ui_w
-            if bw < cw { cw = bw }
-            u64 uy = 0
-            while uy < g_ui_h && (g_pad_top + uy) < bh {
-                u64 srow = sw_fb + uy * g_ui_w * 4
-                u64 drow = bbits + (g_pad_top + uy) * bstride * 4
-                u64 x = 0
-                while x < cw {
-                    u64 px = load32(srow + x * 4)
-                    u64 rb = ((px & 0xFF) << 16) | ((px >> 16) & 0xFF) | (px & 0xFF00FF00)
-                    store32(drow + x * 4, rb)
-                    x = x + 1
+            if bbits != 0 && bw > 0 && bh > 0 {
+                g_phys_w = bw
+                g_phys_h = bh
+                u64 short_side = bw
+                if bh < short_side { short_side = bh }
+                if short_side > 720 {
+                    g_buf_w = (bw * 720) / short_side
+                    g_buf_h = (bh * 720) / short_side
+                } else {
+                    g_buf_w = bw
+                    g_buf_h = bh
                 }
-                uy = uy + 1
-            }
-            // Bottom safe-area inset
-            y = g_pad_top + g_ui_h
-            while y < bh {
-                u64 drow = bbits + y * bstride * 4
-                u64 x = 0
-                while x < bw { store32(drow + x * 4, bg_px); x = x + 1 }
-                y = y + 1
+                if g_buf_w > 2400 { g_buf_w = 2400 }
+                if g_buf_h > 2400 { g_buf_h = 2400 }
+                if g_fullscreen != 0 || bw > bh {
+                    g_pad_top = 12
+                    g_pad_bot = 12
+                } else {
+                    g_pad_top = 72
+                    g_pad_bot = 72
+                }
+                g_ui_w = g_buf_w
+                g_ui_h = g_buf_h - g_pad_top - g_pad_bot
+                if g_ui_h < 120 { g_ui_h = 120 }
+                u64 need = g_ui_w * g_ui_h * 4
+                if need > sw_fb_cap {
+                    free(sw_fb)
+                    sw_fb = sp_alloc_zero(need)
+                    sw_fb_cap = need
+                    store64(ui + 0x18, sw_fb)
+                }
+                store64(ui + 0x20, g_ui_w)
+                store64(ui + 0x28, g_ui_h)
+
+                kr_app_render(ui)
+                if g_whisper_active != 0 && g_br_open == 0 {
+                    ui_rect_a(ui, 16, 14, 210, 32, (220 << 24) | 0x4A2E08)
+                    ui_text(ui, load64(ui + 0x30), 28, 22, (220 << 32) | (255 << 24) | 0xF5BE2D, "WHISPER SYNCING...")
+                }
+                if g_br_open != 0 { sp_browser_render(ui) }
+
+                u64 bg_px = 0xFF140A0A
+                if g_buf_w == bw && g_buf_h == bh {
+                    u64 y = 0
+                    while y < g_pad_top && y < bh {
+                        u64 drow = bbits + y * bstride * 4
+                        u64 x = 0
+                        while x < bw { store32(drow + x * 4, bg_px); x = x + 1 }
+                        y = y + 1
+                    }
+                    u64 uy = 0
+                    while uy < g_ui_h && (g_pad_top + uy) < bh {
+                        u64 srow = sw_fb + uy * g_ui_w * 4
+                        u64 drow = bbits + (g_pad_top + uy) * bstride * 4
+                        u64 x = 0
+                        while x < bw {
+                            u64 px = load32(srow + x * 4)
+                            u64 rb = ((px & 0xFF) << 16) | ((px >> 16) & 0xFF) | (px & 0xFF00FF00)
+                            store32(drow + x * 4, rb)
+                            x = x + 1
+                        }
+                        uy = uy + 1
+                    }
+                    y = g_pad_top + g_ui_h
+                    while y < bh {
+                        u64 drow = bbits + y * bstride * 4
+                        u64 x = 0
+                        while x < bw { store32(drow + x * 4, bg_px); x = x + 1 }
+                        y = y + 1
+                    }
+                } else {
+                    u64 dx16 = (g_ui_w << 16) / bw
+                    u64 y = 0
+                    while y < bh {
+                        u64 ly = (y * g_buf_h) / bh
+                        u64 drow = bbits + y * bstride * 4
+                        if ly < g_pad_top || ly >= g_pad_top + g_ui_h {
+                            u64 x = 0
+                            while x < bw { store32(drow + x * 4, bg_px); x = x + 1 }
+                        } else {
+                            u64 srow = sw_fb + (ly - g_pad_top) * g_ui_w * 4
+                            u64 sx16 = 0
+                            u64 x = 0
+                            while x < bw {
+                                u64 sx = sx16 >> 16
+                                u64 px = load32(srow + sx * 4)
+                                u64 rb = ((px & 0xFF) << 16) | ((px >> 16) & 0xFF) | (px & 0xFF00FF00)
+                                store32(drow + x * 4, rb)
+                                sx16 = sx16 + dx16
+                                x = x + 1
+                            }
+                        }
+                        y = y + 1
+                    }
+                }
             }
             ANativeWindow_unlockAndPost(win)
             if frame_count == 0 { sp_log("First SpicyRift UI frame rendered to ANativeWindow!") }
@@ -1523,16 +1555,15 @@ fn on_pause(u64 activity)   { g_paused_bg = 1 }
 
 fn on_win_created(u64 activity, u64 window) {
     g_window = window
-    g_win_gen = g_win_gen + 1
 }
 
 fn on_win_resized(u64 activity, u64 window) {
     g_window = window
-    g_win_gen = g_win_gen + 1
 }
 
 fn on_win_destroyed(u64 activity, u64 window) {
     g_window = 0
+    g_win_cfg = 0
 }
 
 fn on_iq_created(u64 activity, u64 queue) {
@@ -1544,8 +1575,8 @@ fn on_iq_destroyed(u64 activity, u64 queue) {
 }
 
 fn on_destroy(u64 activity) {
-    g_running = 0
     g_window  = 0
+    g_win_cfg = 0
     g_pending_iq = 0
 }
 
@@ -1570,6 +1601,9 @@ fn ANativeActivity_onCreate(u64 activity, u64 saved_state, u64 saved_state_size)
     store64(cbs + 88, fn_addr("on_iq_created"))
     store64(cbs + 96, fn_addr("on_iq_destroyed"))
 
-    u64[1] tid
-    pthread_create(tid, 0, fn_addr("spicy_apk_thread"), 0)
+    if g_sp_started == 0 {
+        g_sp_started = 1
+        u64[1] tid
+        pthread_create(tid, 0, fn_addr("spicy_apk_thread"), 0)
+    }
 }
