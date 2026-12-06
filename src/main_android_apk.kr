@@ -374,8 +374,20 @@ fn sp_aaudio_ensure(u64 rate) {
     }
 }
 
+fn sp_at_get_env() -> u64 {
+    if g_activity == 0 { return 0 }
+    u64 vm = load64(g_activity + 8)
+    if vm == 0 { return 0 }
+    u64 vmt = load64(vm)
+    u64 fn_attach = load64(vmt + 4 * 8)
+    u64[1] ebox
+    store64(ebox, 0)
+    if call_ptr(fn_attach, vm, ebox, 0) != 0 { return 0 }
+    return load64(ebox)
+}
+
 fn sp_at_close() {
-    u64 env = g_at_env
+    u64 env = sp_at_get_env()
     if env == 0 { return }
     u64 t = load64(env)
     u64 fn_exc_clear  = load64(t + 17 * 8)
@@ -397,20 +409,9 @@ fn sp_at_close() {
 
 fn sp_at_ensure(u64 rate) {
     if g_at_obj != 0 && g_at_rate == rate { return }
-    if g_activity == 0 { return }
-    if g_at_env == 0 {
-        u64 vm = load64(g_activity + 8)
-        if vm == 0 { return }
-        u64 vmt = load64(vm)
-        u64 fn_attach = load64(vmt + 4 * 8)
-        u64[1] ebox
-        store64(ebox, 0)
-        if call_ptr(fn_attach, vm, ebox, 0) != 0 { return }
-        g_at_env = load64(ebox)
-        if g_at_env == 0 { return }
-    }
+    u64 env = sp_at_get_env()
+    if env == 0 { return }
     if g_at_obj != 0 { sp_at_close() }
-    u64 env = g_at_env
     u64 t = load64(env)
     u64 fn_find_cls   = load64(t + 6 * 8)
     u64 fn_exc_clear  = load64(t + 17 * 8)
@@ -469,10 +470,11 @@ fn sp_at_ensure(u64 rate) {
 }
 
 fn sp_at_write(u64 pcm, u64 frames) -> u64 {
-    if g_at_env == 0 || g_at_obj == 0 || g_at_sarr == 0 || g_at_m_write == 0 { return 0 }
+    if g_at_obj == 0 || g_at_sarr == 0 || g_at_m_write == 0 { return 0 }
+    u64 env = sp_at_get_env()
+    if env == 0 { return 0 }
     u64 nshorts = frames * 2
     if nshorts > 4096 { nshorts = 4096 }
-    u64 env = g_at_env
     u64 t = load64(env)
     u64 fn_set_sarr   = load64(t + 210 * 8)
     u64 fn_call_int_a = load64(t + 51 * 8)
