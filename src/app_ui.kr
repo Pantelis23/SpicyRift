@@ -75,10 +75,22 @@ fn ui_put_time(u64 dst, u64 pos, u64 ms) -> u64 {
     return pos
 }
 
+static u64 g_sp_fb_stride = 0
+
+fn ui_stride_of(u64 ui) -> u64 {
+    u64 ww = load64(ui + 0x20)
+    if g_sp_fb_stride >= ww { return g_sp_fb_stride }
+    return ww
+}
+
 fn ui_rect(u64 ui, i64 rx, i64 ry, i64 rw, i64 rh, u64 rgb) {
     // Expects alpha already stored at ui + 0x198 or use ui_rect_a
+    i64 ww = load64(ui + 0x20)
+    if rx < 0 { rw = rw + rx; rx = 0 }
+    if rx + rw > ww { rw = ww - rx }
+    if rw <= 0 || rh <= 0 { return }
     u64 rc = ui + 0x160
-    store64(rc + 0,  load64(ui + 0x20))
+    store64(rc + 0,  ui_stride_of(ui))
     store64(rc + 8,  load64(ui + 0x28))
     store64(rc + 16, rx)
     store64(rc + 24, ry)
@@ -90,8 +102,12 @@ fn ui_rect(u64 ui, i64 rx, i64 ry, i64 rw, i64 rh, u64 rgb) {
 
 fn ui_rect_a(u64 ui, i64 rx, i64 ry, i64 rw, i64 rh, u64 rgba) {
     // rgba = (alpha << 24) | rgb
+    i64 ww = load64(ui + 0x20)
+    if rx < 0 { rw = rw + rx; rx = 0 }
+    if rx + rw > ww { rw = ww - rx }
+    if rw <= 0 || rh <= 0 { return }
     u64 rc = ui + 0x160
-    store64(rc + 0,  load64(ui + 0x20))
+    store64(rc + 0,  ui_stride_of(ui))
     store64(rc + 8,  load64(ui + 0x28))
     store64(rc + 16, rx)
     store64(rc + 24, ry)
@@ -278,7 +294,7 @@ fn ui_lerp_rgb(u64 c0, u64 c1, u64 t_q8) -> u64 {
 fn ui_text(u64 ui, u64 blob, i64 x, i64 y, u64 sq8_rgba, u64 txt) {
     // sq8_rgba = (sq8 << 32) | (alpha << 24) | rgb
     u64 tx = ui + 0x1A0
-    store64(tx + 0,  load64(ui + 0x20))
+    store64(tx + 0,  ui_stride_of(ui))
     store64(tx + 8,  load64(ui + 0x28))
     store64(tx + 32, x)
     store64(tx + 40, y)
@@ -768,7 +784,7 @@ fn kr_app_render(u64 ui) {
     store64(cols + 8,  kr_palette_rgb(st, 1))
     store64(cols + 16, kr_palette_rgb(st, 2))
     u64 te = (load64(ui + 0x70) << 16) | (load64(ui + 0x68) & 0xFFFF)
-    kr_fb_draw_bg(fb, rscr, ww, wh, te, cols)
+    kr_fb_draw_bg(fb, rscr, (ui_stride_of(ui) << 32) | ww, wh, te, cols)
 
     u64 qa_fp  = load64(ui + 0xA0)
     u64 q_w    = (310 * qa_fp) >> 16

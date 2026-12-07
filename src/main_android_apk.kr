@@ -1304,8 +1304,8 @@ fn spicy_apk_thread(u64 arg) -> u64 {
     u64 mp3dec = sp_alloc_zero(131072)
     u64 offs   = sp_alloc_zero(262144)
     u64 rt     = sp_alloc_zero(4096)
-    u64 sw_fb_cap = 1600 * 1600 * 4
-    u64 sw_fb  = sp_alloc_zero(sw_fb_cap)
+    u64 sw_fb_cap = 0
+    u64 sw_fb  = 0
 
     store64(rt + 0x00, st)
     store64(rt + 0x20, mp3dec)
@@ -1464,25 +1464,13 @@ fn spicy_apk_thread(u64 arg) -> u64 {
                 g_ui_w = g_buf_w
                 g_ui_h = g_buf_h - g_pad_top - g_pad_bot
                 if g_ui_h < 120 { g_ui_h = 120 }
-                u64 need = g_ui_w * g_ui_h * 4
-                if need > sw_fb_cap {
-                    free(sw_fb)
-                    sw_fb = sp_alloc_zero(need)
-                    sw_fb_cap = need
-                    store64(ui + 0x18, sw_fb)
-                }
+                u64 bg_px = 0xFF140A0A
                 store64(ui + 0x20, g_ui_w)
                 store64(ui + 0x28, g_ui_h)
-
-                kr_app_render(ui)
-                if g_whisper_active != 0 && g_br_open == 0 {
-                    ui_rect_a(ui, 16, 14, 210, 32, (220 << 24) | 0x4A2E08)
-                    ui_text(ui, load64(ui + 0x30), 28, 22, (220 << 32) | (255 << 24) | 0xF5BE2D, "WHISPER SYNCING...")
-                }
-                if g_br_open != 0 { sp_browser_render(ui) }
-
-                u64 bg_px = 0xFF140A0A
-                if g_buf_w == bw && g_buf_h == bh {
+                if g_buf_w == bw && g_buf_h == bh && bstride >= bw {
+                    // Direct zero-copy render into ANativeWindow buffer for ANY GPU stride (saves ~3.3 MB RAM + full blit!)
+                    if sw_fb != 0 { free(sw_fb); sw_fb = 0; sw_fb_cap = 0 }
+                    g_sp_fb_stride = bstride
                     u64 y = 0
                     while y < g_pad_top && y < bh {
                         u64 drow = bbits + y * bstride * 4
@@ -1490,19 +1478,13 @@ fn spicy_apk_thread(u64 arg) -> u64 {
                         while x < bw { store32(drow + x * 4, bg_px); x = x + 1 }
                         y = y + 1
                     }
-                    u64 uy = 0
-                    while uy < g_ui_h && (g_pad_top + uy) < bh {
-                        u64 srow = sw_fb + uy * g_ui_w * 4
-                        u64 drow = bbits + (g_pad_top + uy) * bstride * 4
-                        u64 x = 0
-                        while x < bw {
-                            u64 px = load32(srow + x * 4)
-                            u64 rb = ((px & 0xFF) << 16) | ((px >> 16) & 0xFF) | (px & 0xFF00FF00)
-                            store32(drow + x * 4, rb)
-                            x = x + 1
-                        }
-                        uy = uy + 1
+                    store64(ui + 0x18, bbits + g_pad_top * bstride * 4)
+                    kr_app_render(ui)
+                    if g_whisper_active != 0 && g_br_open == 0 {
+                        ui_rect_a(ui, 16, 14, 210, 32, (220 << 24) | 0x4A2E08)
+                        ui_text(ui, load64(ui + 0x30), 28, 22, (220 << 32) | (255 << 24) | 0xF5BE2D, "WHISPER SYNCING...")
                     }
+                    if g_br_open != 0 { sp_browser_render(ui) }
                     y = g_pad_top + g_ui_h
                     while y < bh {
                         u64 drow = bbits + y * bstride * 4
@@ -1511,6 +1493,20 @@ fn spicy_apk_thread(u64 arg) -> u64 {
                         y = y + 1
                     }
                 } else {
+                    g_sp_fb_stride = g_ui_w
+                    u64 need = g_ui_w * g_ui_h * 4
+                    if need > sw_fb_cap {
+                        if sw_fb != 0 { free(sw_fb) }
+                        sw_fb = sp_alloc_zero(need)
+                        sw_fb_cap = need
+                    }
+                    store64(ui + 0x18, sw_fb)
+                    kr_app_render(ui)
+                    if g_whisper_active != 0 && g_br_open == 0 {
+                        ui_rect_a(ui, 16, 14, 210, 32, (220 << 24) | 0x4A2E08)
+                        ui_text(ui, load64(ui + 0x30), 28, 22, (220 << 32) | (255 << 24) | 0xF5BE2D, "WHISPER SYNCING...")
+                    }
+                    if g_br_open != 0 { sp_browser_render(ui) }
                     u64 dx16 = (g_ui_w << 16) / bw
                     u64 y = 0
                     while y < bh {
@@ -1524,10 +1520,7 @@ fn spicy_apk_thread(u64 arg) -> u64 {
                             u64 sx16 = 0
                             u64 x = 0
                             while x < bw {
-                                u64 sx = sx16 >> 16
-                                u64 px = load32(srow + sx * 4)
-                                u64 rb = ((px & 0xFF) << 16) | ((px >> 16) & 0xFF) | (px & 0xFF00FF00)
-                                store32(drow + x * 4, rb)
+                                store32(drow + x * 4, load32(srow + (sx16 >> 16) * 4))
                                 sx16 = sx16 + dx16
                                 x = x + 1
                             }
