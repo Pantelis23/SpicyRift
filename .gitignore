@@ -24,3 +24,6 @@ src/main_android.kr
 __pycache__/
 *.pyc
 .DS_Store
+
+# Signing keys: whoever has one can make updates of the app
+keys/

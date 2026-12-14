@@ -11,6 +11,10 @@ import "app_ui.kr"
 import "dbus_mpris.kr"
 import "whisper_sync.kr"
 import "media_extras.kr"
+import "lyrics_files.kr"
+import "auto_sync.kr"
+import "linux_files.kr"
+import "save_over.kr"
 
 fn kr_x11_poll_event(u64 xw, u64 ev) -> u64 { return x11_poll_event(xw, ev) }
 
@@ -233,12 +237,18 @@ fn rt_map_readonly_file(u64 path, u64 out_sz) -> u64 {
     return base
 }
 
-fn rt_write_whole_file(u64 path, u64 buf, u64 len) -> i64 {
-    i64 fd = syscall_raw(2, path, 0x241, 420, 0, 0, 0)
-    if fd < 0 { return 0 - 1 }
-    rt_write_all(fd, buf, len)
-    syscall_raw(3, fd, 0, 0, 0, 0, 0)
+fn rt_write_whole_file(u64 path, u64 buf, u64 len) -> i64 { return save_file(path, buf, len) }
+
+fn rt_file_exists(u64 path) -> u64 {
+    if lx_access(path, 4) == 0 { return 1 }
     return 0
+}
+
+fn rt_sync_note(u64 _mp3, u64 _ok) { }
+
+fn rt_nap(u64 ms) {
+    u64[2] ts
+    rt_sleep_ms(ts, ms)
 }
 
 // ---------------------------------------------------------------------------
@@ -274,12 +284,11 @@ fn rt_load_current_track(u64 rt) {
     if kr_queue_count(st) == 0 { return }
     u64 tid = kr_queue_slot_track(st, kr_queue_cur_slot(st))
     u64 mp3_path = kr_queue_path(st, tid)
-    u64 lrc_path = kr_queue_lrc_path(st, tid)
 
     // Open & read MP3 file
     // Reset lyrics & active stream state before open so a missing/moved file
     // stops cleanly instead of leaving stale lyrics and cur_fr >= nfr looping forever.
-    kr_lyrics_clear(st)
+    rt_drop_lyrics(rt)
     kr_lock(rt + 0x28)
     store64(rt + 0x08, 0)
     store64(rt + 0x80, 0)
@@ -355,38 +364,6 @@ fn rt_load_current_track(u64 rt) {
     u64 dur_ms = (n * 1152 * 1000) / rate
     kr_queue_set_dur(st, tid, dur_ms)
 
-    // Load & parse .lrc / .txt lyrics
-    kr_lyrics_clear(st)
-    if lrc_path != 0 && load8(lrc_path) != 0 {
-        i64 lfd = syscall_raw(2, lrc_path, 0, 0, 0, 0, 0)
-        if lfd >= 0 {
-            if syscall_raw(5, lfd, sbuf, 0, 0, 0, 0) == 0 {
-                u64 lsz = load64(sbuf + 48)
-                if lsz > 0 && lsz < 512 * 1024 {
-                    u64 lbuf = rt_mmap(lsz + 16)
-                    if lbuf != 0 {
-                        if rt_read_file_all(lfd, lbuf, lsz) == lsz {
-                            store8(lbuf + lsz, 0)
-                            kr_lyrics_parse(st, lbuf, lsz, dur_ms)
-                        }
-                        rt_munmap(lbuf, lsz + 16)
-                    }
-                }
-            }
-            syscall_raw(3, lfd, 0, 0, 0, 0, 0)
-        }
-    }
-    if kr_lyrics_count(st) == 0 {
-        u64 ubuf = rt_mmap(65536)
-        if ubuf != 0 {
-            u64 ulen = kr_id3_extract_uslt(buf, sz, ubuf, 65500)
-            if ulen > 0 {
-                kr_lyrics_parse(st, ubuf, ulen, dur_ms)
-            }
-            rt_munmap(ubuf, 65536)
-        }
-    }
-
     // Swap active stream under audio spinlock
     kr_lock(rt + 0x28)
     u64 old_raw  = load64(rt + 0x68)
@@ -407,6 +384,7 @@ fn rt_load_current_track(u64 rt) {
 
     if old_raw != 0  { rt_munmap(old_raw, old_len) }
     if old_offs != 0 { rt_munmap(old_offs, 256 * 1024) }
+    rt_load_lyrics(rt, tid, buf, sz)
 }
 
 fn rt_seek_to_ms(u64 rt, i64 target_ms) {
@@ -442,51 +420,6 @@ fn rt_seek_to_ms(u64 rt, i64 target_ms) {
     kr_unlock(rt + 0x28)
 }
 
-fn rt_save_current_lrc(u64 rt) {
-    u64 st = load64(rt + 0x30)
-    u64 lc = kr_lyrics_count(st)
-    if kr_queue_count(st) == 0 || lc == 0 { return }
-    u64 tid = kr_queue_slot_track(st, kr_queue_cur_slot(st))
-    u64 mp3 = kr_queue_path(st, tid)
-    u64 outp = rt + 0x500
-    u64 plen = rt_strcpy(outp, mp3, 250)
-    // Replace extension with .lrc
-    u64 dot = plen
-    while dot > 0 {
-        dot = dot - 1
-        if load8(outp + dot) == 46 { break }
-    }
-    if load8(outp + dot) == 46 { plen = dot }
-    rt_strcat(outp, plen, ".lrc", 256)
-
-    // open(outp, O_WRONLY|O_CREAT|O_TRUNC = 0x241, 0644 = 420)
-    i64 fd = syscall_raw(2, outp, 0x241, 420, 0, 0, 0)
-    if fd < 0 { return }
-    u64 lbuf = rt + 0x600
-    u64 i = 0
-    while i < lc {
-        u64 ms = kr_lyrics_time_ms(st, i)
-        u64 m  = ms / 60000
-        u64 s  = (ms / 1000) % 60
-        u64 cs = (ms % 1000) / 10
-        store8(lbuf + 0, 91) // '['
-        store8(lbuf + 1, 48 + (m / 10))
-        store8(lbuf + 2, 48 + (m % 10))
-        store8(lbuf + 3, 58) // ':'
-        store8(lbuf + 4, 48 + (s / 10))
-        store8(lbuf + 5, 48 + (s % 10))
-        store8(lbuf + 6, 46) // '.'
-        store8(lbuf + 7, 48 + (cs / 10))
-        store8(lbuf + 8, 48 + (cs % 10))
-        store8(lbuf + 9, 93) // ']'
-        u64 p = rt_strcat(lbuf, 10, kr_lyrics_text(st, i), 240)
-        store8(lbuf + p, 10) // '\n'
-        rt_write_all(fd, lbuf, p + 1)
-        i = i + 1
-    }
-    syscall_raw(3, fd, 0, 0, 0, 0, 0)
-}
-
 // ---------------------------------------------------------------------------
 // Directory & CLI Path Scanner (getdents64, zero libc)
 // ---------------------------------------------------------------------------
@@ -494,7 +427,6 @@ fn rt_add_mp3_path(u64 rt, u64 path) {
     u64 st = load64(rt + 0x30)
     u64 title = rt + 0x600
     u64 lrc   = rt + 0x700
-    u64 stem  = rt + 0x800
 
     // Extract basename after last '/'
     u64 plen = rt_strlen(path)
@@ -537,20 +469,10 @@ fn rt_add_mp3_path(u64 rt, u64 path) {
     }
 
     // Check <stem>.lrc, then <stem>.txt via SYS_access (21, R_OK=4)
-    u64 slen = rt_strcpy(stem, path, 245)
-    d = slen
-    while d > 0 {
-        d = d - 1
-        if load8(stem + d) == 46 { store8(stem + d, 0); slen = d; break }
-    }
-    rt_strcpy(lrc, stem, 250)
-    rt_strcat(lrc, slen, ".lrc", 256)
-    if syscall_raw(21, lrc, 4, 0, 0, 0, 0) != 0 {
-        rt_strcpy(lrc, stem, 250)
-        rt_strcat(lrc, slen, ".txt", 256)
-        if syscall_raw(21, lrc, 4, 0, 0, 0, 0) != 0 {
-            store8(lrc, 0)
-        }
+    kr_sibling(lrc, path, ".lrc")
+    if rt_file_exists(lrc) == 0 {
+        kr_sibling(lrc, path, ".txt")
+        if rt_file_exists(lrc) == 0 { store8(lrc, 0) }
     }
     kr_queue_add(st, title, path, lrc, 0)
 }
@@ -729,73 +651,8 @@ fn kr_audio_thread(u64 rt) {
 }
 
 // ---------------------------------------------------------------------------
-// Background Auto-Sync Thread (Pure KernRift Whisper tiny.en)
-// Automatically detects any .mp3 + .txt missing a .lrc, aligns word-by-word,
-// writes <stem>.lrc, and notifies main thread to hot-reload lyrics!
+// File Picker, Config & Dropped Files
 // ---------------------------------------------------------------------------
-fn rt_reload_current_lyrics(u64 rt) {
-    u64 st = load64(rt + 0x30)
-    if kr_queue_count(st) == 0 { return }
-    u64 tid = kr_queue_slot_track(st, kr_queue_cur_slot(st))
-    u64 lrc_path = kr_queue_lrc_path(st, tid)
-    if lrc_path == 0 || load8(lrc_path) == 0 { return }
-    i64 lfd = syscall_raw(2, lrc_path, 0, 0, 0, 0, 0)
-    if lfd < 0 { return }
-    u64 sbuf = rt + 0x440
-    if syscall_raw(5, lfd, sbuf, 0, 0, 0, 0) == 0 {
-        u64 lsz = load64(sbuf + 48)
-        if lsz > 0 && lsz < 512 * 1024 {
-            u64 lbuf = rt_mmap(lsz + 16)
-            if lbuf != 0 {
-                if rt_read_file_all(lfd, lbuf, lsz) == lsz {
-                    store8(lbuf + lsz, 0)
-                    kr_lyrics_clear(st)
-                    kr_lyrics_parse(st, lbuf, lsz, load64(rt + 0x98))
-                }
-                rt_munmap(lbuf, lsz + 16)
-            }
-        }
-    }
-    syscall_raw(3, lfd, 0, 0, 0, 0, 0)
-}
-
-@export
-fn kr_sync_thread(u64 rt) {
-    u64 st = load64(rt + 0x30)
-    u64 qc = kr_queue_count(st)
-    u64 scratch = rt_mmap(4096)
-    if scratch == 0 { return }
-    u64 stem = scratch
-    u64 lrc  = scratch + 512
-    u64 txt  = scratch + 1024
-
-    u64 tid = 0
-    while tid < qc && load64(rt + 0x00) == 0 {
-        u64 mp3 = kr_queue_path(st, tid)
-        u64 slen = rt_strcpy(stem, mp3, 245)
-        u64 d = slen
-        while d > 0 {
-            d = d - 1
-            if load8(stem + d) == 46 { store8(stem + d, 0); slen = d; break }
-        }
-        rt_strcpy(lrc, stem, 250)
-        rt_strcat(lrc, slen, ".lrc", 255)
-        rt_strcpy(txt, stem, 250)
-        rt_strcat(txt, slen, ".txt", 255)
-
-        // If .lrc is missing AND .txt exists -> auto-sync via pure-KernRift Whisper tiny.en!
-        if syscall_raw(21, lrc, 4, 0, 0, 0, 0) != 0 && syscall_raw(21, txt, 4, 0, 0, 0, 0) == 0 {
-            if kr_whisper_sync_track(mp3, txt, lrc) == 0 {
-                // Update track's lrc_path in player_core state arena (offset 0x11A00 + tid * 256)
-                rt_strcpy(st + 0x11A00 + tid * 256, lrc, 256)
-                atomic_store(rt + 0xD8, tid + 1)
-            }
-        }
-        tid = tid + 1
-    }
-    rt_munmap(scratch, 4096)
-}
-
 fn rt_pick_mp3_linux(u64 envp, u64 out_path, u64 cap) -> u64 {
     if cap < 16 { return 0 }
     store8(out_path, 0)
@@ -949,6 +806,7 @@ fn main() {
     u64 disc    = rt_mmap(8192)
     if rt == 0 || st == 0 || xw == 0 || ui == 0 { syscall_raw(231, 1, 0, 0, 0, 0, 0) }
 
+    store64(rt + 0x1000, st)
     store64(rt + 0x30, st)
     store64(rt + 0x38, mp3dec)
     store64(rt + 0x40, krau)
@@ -1065,10 +923,8 @@ fn main() {
     if kr_queue_count(st) > 0 { rt_load_current_track(rt) }
     u64 astk = rt_mmap(65536)
     u64 mstk = rt_mmap(65536)
-    u64 sstk = rt_mmap(65536)
     kr_spawn_thread(fn_addr("kr_audio_thread"), rt, astk + 65536)
     kr_spawn_thread(fn_addr("kr_mpris_thread"), rt, mstk + 65536)
-    kr_spawn_thread(fn_addr("kr_sync_thread"),  rt, sstk + 65536)
 
     u64 ts = rt + 0x400
     u64 last_t  = rt_now_ms(ts)
@@ -1093,14 +949,13 @@ fn main() {
         u64 mcmd = load64(rt + 0x10)
         if mcmd != 0 { store64(rt + 0x10, 0) }
 
-        // Hot-reload lyrics if background Whisper auto-sync just finished the active track!
-        u64 synced_tid = atomic_load(rt + 0xD8)
-        if synced_tid != 0 {
-            atomic_store(rt + 0xD8, 0)
-            if kr_queue_count(st) > 0 && kr_queue_slot_track(st, kr_queue_cur_slot(st)) == (synced_tid - 1) {
-                rt_reload_current_lyrics(rt)
+        // Not while lines are being timed by hand
+        if load64(ui + 0xA8) == 0 {
+            if sync_take(rt + 0x1000) != 0 {
+                rt_use_lyrics_file(rt, kr_queue_lrc_path(st, kr_queue_slot_track(st, kr_queue_cur_slot(st))))
             }
         }
+        if sync_due(rt + 0x1000) != 0 { kr_spawn_thread(fn_addr("kr_sync_thread"), rt + 0x1000, rt_mmap(65536) + 65536) }
 
         store64(ui + 0x48, pos_ms)
         store64(ui + 0x50, dur_ms)
@@ -1143,10 +998,11 @@ fn main() {
             }
             kr_unlock(rt + 0x28)
         }
+        if (flags & 8) != 0 && kr_queue_count(st) == 0 { rt_unload_track(rt) }
         if (flags & 16) != 0 { rt_load_current_track(rt) }
         if (flags & 32) != 0 { rt_seek_to_ms(rt, load64(ui + 0xE0)) }
         if (flags & 64) != 0 { store64(rt + 0xB0, load64(ui + 0xE8)) }
-        if (flags & 128) != 0 { rt_save_current_lrc(rt) }
+        if (flags & 128) != 0 { if rt_save_current_lrc(rt) == 0 { store64(ui + 0x9A8, t_now + 5000) } }
         if (flags & 256) != 0 { kr_x11_toggle_fullscreen(xw) }
         if (flags & 512) != 0 { rt_add_mp3_dialog(rt, envp) }
         if (flags & 1024) != 0 { rt_save_cfg(rt) }

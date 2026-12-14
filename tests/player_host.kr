@@ -1,0 +1,156 @@
+// tests/player_host.kr -- the Linux player without its window, driven by the steps on the command line. run_checks.py
+// puts this behind src/main.kr, whose main() it renames, and takes the window's events from here.
+//   add=<path> scan=<path> rm=<slot> up=<slot> down=<slot> jump=<slot> shuffle        the queue
+//   load  lyrics  time=<line>=<ms>  save  src                                         the lyrics of the current track
+//   key=<key code> at=<ms> ended step flags sync?                                     kr_app_step, and what it asks for
+//   write=<path>=<text> full big=<path>=<bytes>                                       rt_write_whole_file
+//   deny=<n>   system call n fails from here on       whisper=<name>   kr_whisper_sync_track on <name>.mp3
+//   due take thread                                                                   the auto-sync
+
+static u64 h_key = 0
+fn h_poll(u64 _xw, u64 ev) -> u64 {
+    if h_key == 0 { return 0 }
+    store64(ev + 8, h_key)
+    h_key = 0
+    return 1
+}
+
+static u8[1024] h_val
+fn h_arg(u64 step, u64 name) -> u64 {
+    u64 n = rt_strlen(name)
+    u64 i = 0
+    while i < n { if load8(step + i) != load8(name + i) { return 0 } i = i + 1 }
+    if load8(step + n) != '=' { return 0 }
+    rt_strcpy(h_val, step + n + 1, 1024)
+    return h_val
+}
+// Cuts `s` at its first '='; the text after it.
+fn h_rest(u64 s) -> u64 {
+    u64 i = 0
+    while load8(s + i) != 0 { if load8(s + i) == '=' { store8(s + i, 0); return s + i + 1 } i = i + 1 }
+    return s + i
+}
+fn h_num(u64 s) -> u64 { u64 v = 0; u64 i = 0; while load8(s + i) >= 48 && load8(s + i) <= 57 { v = v * 10 + load8(s + i) - 48; i = i + 1 } return v }
+fn h_is(u64 a, u64 b) -> u64 { return kr_path_eq(a, b) }
+fn h_base(u64 p) -> u64 {
+    u64 b = p
+    while load8(p) != 0 { if load8(p) == '/' { b = p + 1 } p = p + 1 }
+    return b
+}
+
+fn main() {
+    u64 rt = rt_mmap(8192)
+    u64 st = rt_mmap(512 * 1024)
+    u64 ui = rt_mmap(4096)
+    store64(rt + 0x30, st)
+    store64(rt + 0x38, rt_mmap(65536))
+    store64(rt + 0xD0, rt_mmap(8192))
+    store64(rt + 0x1000, st)
+    store64(ui, st)
+    kr_queue_clear(st)
+    u64 a = 1
+    while a < cli_argc {
+        u64 s = load64(cli_argv + a * 8)
+        a = a + 1
+        u64 v = 0
+        if h_is(s, "list") != 0 {
+            u64 i = 0
+            while i < kr_queue_count(st) {
+                u64 t = kr_queue_slot_track(st, i)
+                if i == kr_queue_cur_slot(st) { print_str(">") }
+                print(t); print_str(" "); print_str(h_base(kr_queue_path(st, t)))
+                print_str(" "); println_str(h_base(kr_queue_lrc_path(st, t)))
+                i = i + 1
+            }
+            println(f"{kr_queue_count(st)} tracks")
+            continue
+        }
+        if h_is(s, "shuffle") != 0 { kr_queue_toggle_shuffle(st, 7); continue }
+        if h_is(s, "load") != 0 { rt_load_current_track(rt); println(f"playing {load64(rt + 0x08)} frames {load64(rt + 0x80) != 0}"); continue }
+        if h_is(s, "unload") != 0 { rt_unload_track(rt); println(f"playing {load64(rt + 0x08)} raw {load64(rt + 0x68)} lines {kr_lyrics_count(st)}"); continue }
+        if h_is(s, "lyrics") != 0 {
+            u64 i = 0
+            while i < kr_lyrics_count(st) {
+                print(kr_lyrics_time_ms(st, i)); print_str(" "); print_str(kr_lyrics_text(st, i))
+                println(f" {kr_lyrics_word_count(st, i)}")
+                i = i + 1
+            }
+            println(f"{kr_lyrics_count(st)} lines, {kr_lyrics_timed(st)} timed")
+            continue
+        }
+        if h_is(s, "save") != 0 { println(f"save {rt_save_current_lrc(rt)}"); continue }
+        if h_is(s, "step") != 0 {
+            kr_app_step(ui)
+            println(f"flags {load64(ui + 0xC0)} sync {load64(ui + 0xA8)} line {load64(ui + 0xB0)} slot {kr_queue_cur_slot(st)}")
+            store64(ui + 0x90, 0)
+            continue
+        }
+        if h_is(s, "ended") != 0 { store64(ui + 0x90, 1); continue }
+        if h_is(s, "due") != 0 { println(f"due {sync_due(rt + 0x1000)}"); continue }
+        if h_is(s, "take") != 0 { println(f"take {sync_take(rt + 0x1000)}"); continue }
+        if h_is(s, "thread") != 0 {
+            u64 stk = rt_mmap(65536)
+            kr_spawn_thread(fn_addr("kr_sync_thread"), rt + 0x1000, stk + 65536)
+            continue
+        }
+        if h_is(s, "wait") != 0 {                       // for the thread's result, or its end
+            while atomic_load(rt + 0x1008) == 0 && atomic_load(rt + 0x1010) != 0 { rt_nap(5) }
+            println(f"done {atomic_load(rt + 0x1008) != 0}")
+            continue
+        }
+        if h_is(s, "full") != 0 {                       // RLIMIT_FSIZE 4096, SIGXFSZ ignored: writes fail from there on
+            u64[4] sa
+            store64(sa, 1); store64(sa + 8, 0); store64(sa + 16, 0); store64(sa + 24, 0)
+            syscall_raw(13, 25, sa, 0, 8, 0, 0)
+            u64[2] lim
+            store64(lim, 4096); store64(lim + 8, 4096)
+            syscall_raw(160, 1, lim, 0, 0, 0, 0)
+            continue
+        }
+        v = h_arg(s, "scan"); if v != 0 { rt_scan_path(rt, v); continue }
+        v = h_arg(s, "addraw"); if v != 0 { println(f"add {kr_queue_add(st, "t", v, "", 0)}"); continue }
+        v = h_arg(s, "rm"); if v != 0 { println(f"rm {kr_queue_remove(st, h_num(v))}"); continue }
+        v = h_arg(s, "up"); if v != 0 { kr_queue_move(st, h_num(v), 0); continue }
+        v = h_arg(s, "jump"); if v != 0 { kr_queue_jump(st, h_num(v)); continue }
+        v = h_arg(s, "time"); if v != 0 { u64 r = h_rest(v); kr_lyrics_set_time_ms(st, h_num(v), h_num(r)); continue }
+        v = h_arg(s, "key"); if v != 0 { h_key = h_num(v); continue }
+        v = h_arg(s, "pos"); if v != 0 { store64(ui + 0x48, h_num(v)); continue }
+        v = h_arg(s, "sib"); if v != 0 { u8[256] o; print_str("sib "); print(kr_sibling(o, v, ".lrc")); print_str(" "); println_str(o); continue }
+        v = h_arg(s, "deny")
+        if v != 0 {
+            u64[4] f                                    // struct sock_filter: code, jt, jf, k
+            f[0] = 0x20                                 // the call's number
+            f[1] = 0x15 | (1 << 24) | (h_num(v) << 32)  // another one: skip the next
+            f[2] = 0x06 | (0x00050001 << 32)            // EPERM
+            f[3] = 0x06 | (0x7FFF0000 << 32)
+            u64[2] prog; prog[0] = 4; prog[1] = f
+            syscall_raw(157, 38, 1, 0, 0, 0, 0)         // PR_SET_NO_NEW_PRIVS
+            if syscall_raw(157, 22, 2, prog, 0, 0, 0) != 0 { println_str("NO FILTER"); exit(96) }
+            continue
+        }
+        v = h_arg(s, "whisper")
+        if v != 0 {
+            u8[256] w_mp3
+            u8[256] w_txt
+            u8[256] w_lrc
+            rt_strcat(w_mp3, rt_strcpy(w_mp3, v, 240), ".mp3", 256)
+            rt_strcat(w_txt, rt_strcpy(w_txt, v, 240), ".txt", 256)
+            rt_strcat(w_lrc, rt_strcpy(w_lrc, v, 240), ".lrc", 256)
+            println(f"whisper {kr_whisper_sync_track(w_mp3, w_txt, w_lrc) == 0}")
+            continue
+        }
+        v = h_arg(s, "fill")                            // fill=<path>=<bytes>
+        if v != 0 {
+            u64 n = h_num(h_rest(v))
+            u64 b = rt_mmap(n + 1)
+            u64 i = 0
+            while i < n { store8(b + i, 'x'); i = i + 1 }
+            i64 r = rt_write_whole_file(v, b, n)
+            if r == 0 - 2 { println_str("write damaged") } else { println(f"write {r == 0}") }
+            continue
+        }
+        print_str("no such step: "); println_str(s)
+        syscall_raw(231, 2, 0, 0, 0, 0, 0)
+    }
+    syscall_raw(231, 0, 0, 0, 0, 0, 0)
+}

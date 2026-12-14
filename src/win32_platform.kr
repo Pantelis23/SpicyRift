@@ -88,6 +88,9 @@ static u64 p_waveOutReset           = 0
 static u64 p_waveOutClose           = 0
 
 // kernel32.dll (dynamic)
+static u64 p_MoveFileExA       = 0
+static u64 p_DeleteFileA       = 0
+static u64 p_FlushFileBuffers  = 0
 static u64 p_CreateThread       = 0
 static u64 p_FindFirstFileA     = 0
 static u64 p_FindNextFileA      = 0
@@ -272,6 +275,9 @@ fn win_init_apis() -> i64 {
         p_waveOutClose           = GetProcAddress(m_wmm, "waveOutClose")
     }
 
+    p_MoveFileExA        = GetProcAddress(m_k32, "MoveFileExA")
+    p_DeleteFileA        = GetProcAddress(m_k32, "DeleteFileA")
+    p_FlushFileBuffers   = GetProcAddress(m_k32, "FlushFileBuffers")
     p_CreateThread       = GetProcAddress(m_k32, "CreateThread")
     p_FindFirstFileA     = GetProcAddress(m_k32, "FindFirstFileA")
     p_FindNextFileA      = GetProcAddress(m_k32, "FindNextFileA")
@@ -970,4 +976,31 @@ fn win_audio_close(u64 krau) {
     }
     w64_c1(p_waveOutClose, hwo)
     store64(krau + 0x00, 0)
+}
+
+// Writes a whole new file beside the old one and then gives it that one's name. 0 = saved, -1 = failed, and the old
+// file is as it was. One that is read-only is not replaced.
+fn win_save_file(u64 path, u64 buf, u64 len) -> i64 {
+    u8[1040] tmp
+    rt_strcat(tmp, rt_strcpy(tmp, path, 1024), ".spicyrift-tmp", 1040)
+    u64 h = CreateFileA(tmp, 0x40000000, 0, 0, 2, 0x80, 0)    // GENERIC_WRITE, CREATE_ALWAYS
+    if h == 0 || h == (0 - 1) { return 0 - 1 }
+    u64[1] put_a
+    u64 done = 0
+    u64 ok = 1
+    while done < len && ok != 0 {
+        u64 want = len - done
+        if want > 0x10000000 { want = 0x10000000 }
+        put_a[0] = 0
+        u64 r = WriteFile(h, buf + done, want, put_a, 0) & 0xFFFFFFFF
+        u64 put = put_a[0] & 0xFFFFFFFF
+        if r == 0 || put == 0 { ok = 0 }
+        done = done + put
+    }
+    if (w64_c1(p_FlushFileBuffers, h) & 0xFFFFFFFF) == 0 { ok = 0 }
+    if (CloseHandle(h) & 0xFFFFFFFF) == 0 { ok = 0 }
+    // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    if ok != 0 { if (w64_c3(p_MoveFileExA, tmp, path, 9) & 0xFFFFFFFF) != 0 { return 0 } }
+    w64_c1(p_DeleteFileA, tmp)
+    return 0 - 1
 }

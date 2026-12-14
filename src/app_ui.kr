@@ -349,7 +349,11 @@ fn kr_app_step(u64 ui) {
     // Auto-advance (or Repeat-One) on track end
     if load64(ui + 0x90) != 0 && kr_queue_count(st) > 0 {
         store64(ui + 0x90, 0)
-        if kr_queue_is_repeat(st) != 0 {
+        if load64(ui + 0xA8) != 0 {
+            // The song is over before every line was timed: keep what was. The end is reported again, and then it goes on.
+            store64(ui + 0xA8, 0)
+            ui_emit_flag(ui, 128) // SAVE_LRC
+        } else if kr_queue_is_repeat(st) != 0 {
             store64(ui + 0xE0, 0)
             ui_emit_flag(ui, 32)
         } else {
@@ -557,6 +561,7 @@ fn kr_app_step(u64 ui) {
                                 u64 nqc = kr_queue_count(st)
                                 if qscr > 0 && qscr >= nqc { store64(ui + 0x808, nqc - 1) }
                                 if nqc == 0 {
+                                    store64(ui + 0xA8, 0)
                                     store64(ui + 0x808, 0)
                                     store64(ui + 0xD8, 2); ui_emit_flag(ui, 8)
                                 } else if was_cur != 0 {
@@ -666,6 +671,9 @@ fn kr_app_step(u64 ui) {
     if qa < 0 { qa = 0 }
     if qa > 65536 { qa = 65536 }
     store64(ui + 0xA0, qa)
+
+    // The lines that were being timed belong to the track that was left
+    if (load64(ui + 0xC0) & 16) != 0 { store64(ui + 0xA8, 0) }
 
     // Tick scroll & palette physics
     kr_anim_tick(st, dt, load64(ui + 0x48))
@@ -804,6 +812,13 @@ fn kr_app_render(u64 ui) {
         ui_put_str(sbuf, p, "): ENTER on beat | Backspace undo | L save .lrc", 80)
         ui_set_clip(ui, main_w, bar_y)
         ui_text(ui, font16, 20, 22, (244 << 32) | (255 << 24) | 0xFFFFFF, sbuf)
+    }
+
+    // A save that failed (the shell sets until when this is shown)
+    if load64(ui + 0x80) < load64(ui + 0x9A8) {
+        ui_rect_a(ui, 0, 0, main_w, 34, (235 << 24) | 0x9C1C2C)
+        ui_set_clip(ui, main_w, bar_y)
+        ui_text(ui, font16, 20, 22, (244 << 32) | (255 << 24) | 0xFFFFFF, "COULD NOT SAVE THE .lrc FILE -- press L twice to try again")
     }
 
     // 3. Spicy Lyrics viewport

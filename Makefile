@@ -5,7 +5,11 @@ FAT_BIN := spicy_player.krbo
 APK_OUT := SpicyRift.apk
 SRCS    := $(wildcard src/*.kr)
 
-.PHONY: all win fat apk clean run
+# The key that signs SpicyRift.apk. keys/ is not in the repository and must not be: who has the key can make updates
+# of the app. Losing it means that nobody can.
+SPICYRIFT_APK_KEY ?= keys/spicyrift.key
+
+.PHONY: all win fat apk clean run check install-desktop FORCE
 
 all: $(TARGET)
 
@@ -24,8 +28,12 @@ $(FAT_BIN): $(SRCS)
 
 apk: $(APK_OUT)
 
-$(APK_OUT): $(SRCS) assets/icon.png
+# Always built: make cannot see that SPICYRIFT_APK_KEY names another key than the last time
+$(APK_OUT): FORCE $(SRCS) assets/icon.png
+	@if [ ! -f "$(SPICYRIFT_APK_KEY)" ]; then echo "error: no signing key $(SPICYRIFT_APK_KEY); another one: make apk SPICYRIFT_APK_KEY=<file>"; \
+		echo "  make one for your own builds with: mkdir -p keys && krc --apk-keygen=keys/spicyrift.key"; exit 1; fi
 	$(KRC) --emit=apk --arch=arm64 --target=android --apk-min-sdk=21 --apk-v1 \
+		--apk-key="$(SPICYRIFT_APK_KEY)" \
 		--apk-pkg=org.heniokhos.spicyrift \
 		--apk-label=SpicyRift \
 		--apk-version-code=15 \
@@ -36,6 +44,9 @@ $(APK_OUT): $(SRCS) assets/icon.png
 		--apk-perm=READ_EXTERNAL_STORAGE \
 		src/main_android_apk.kr -o $(APK_OUT)
 
+check:
+	KRC="$(KRC)" python3 tests/run_checks.py
+
 run: $(TARGET)
 	./$(TARGET) ./tracks
 
@@ -45,4 +56,4 @@ install-desktop: $(TARGET)
 	@update-desktop-database $(HOME)/.local/share/applications 2>/dev/null || true
 
 clean:
-	rm -rf build $(TARGET) $(WIN_EXE) $(FAT_BIN)
+	rm -rf build $(TARGET) $(WIN_EXE) $(FAT_BIN) $(APK_OUT)

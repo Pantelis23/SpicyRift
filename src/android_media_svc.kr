@@ -6,9 +6,10 @@
 // Android 13-17's full SystemUI Media Player card with live scrubbing, procedural
 // SpicyRift album art, Bluetooth/headset media keys, and runtime permission prompts.
 
-static u64 g_ams_cmd       = 0 // 1=Prev, 2=Toggle, 3=Next, 4=SeekTo, 5=Play, 6=Pause, 7=FocusChange
-static u64 g_ams_seek_ms   = 0
-static i64 g_ams_focus_val = 0
+// What the UI thread was told, for the audio thread: 1=Prev, 2=Toggle, 3=Next, 4=SeekTo(ms), 5=Play, 6=Pause,
+// 7=FocusChange(value). One thread writes and one reads.
+static u64[32] g_ams_ring          // 16 * (command, argument)
+static u64[2] g_ams_count          // how many were written, how many were read
 static u64 g_ams_sdk       = 24
 static u64 g_ams_title_buf = 0 // 256B
 static u64 g_ams_path_buf  = 0 // 512B current track path for ID3v2 APIC extraction
@@ -174,17 +175,22 @@ fn ams_streq(u64 a, u64 b) -> u64 {
 // Returns per-track Bitmap GlobalRef if present, else falls back to ams_ensure_artwork().
 fn ams_get_track_artwork(u64 env, u64 service, u64 svc_cls) -> u64 {
     u64 def_bmp = ams_ensure_artwork(env, service, svc_cls)
-    if g_ams_path_buf == 0 || load8(g_ams_path_buf) == 0 { return def_bmp }
+    u8[512] path
+    store8(path, 0)
+    pthread_mutex_lock(g_ui_lock)
+    if g_ams_path_buf != 0 { ams_strcpy(path, g_ams_path_buf, 510) }
+    pthread_mutex_unlock(g_ui_lock)
+    if load8(path) == 0 { return def_bmp }
     if g_ams_art_path == 0 {
         g_ams_art_path = malloc(512)
         if g_ams_art_path == 0 { return def_bmp }
         store8(g_ams_art_path, 0)
     }
-    if ams_streq(g_ams_path_buf, g_ams_art_path) != 0 {
+    if ams_streq(path, g_ams_art_path) != 0 {
         if g_ams_track_bmp != 0 { return g_ams_track_bmp }
         return def_bmp
     }
-    ams_strcpy(g_ams_art_path, g_ams_path_buf, 510)
+    ams_strcpy(g_ams_art_path, path, 510)
 
     u64 t = load64(env)
     u64 fn_find_cls  = load64(t + 6 * 8)
@@ -201,7 +207,7 @@ fn ams_get_track_artwork(u64 env, u64 service, u64 svc_cls) -> u64 {
         g_ams_track_bmp = 0
     }
 
-    i64 fd = open(g_ams_path_buf, 0, 0)
+    i64 fd = open(path, 0, 0)
     if fd < 0 { return def_bmp }
     u8[10] hdr
     if read(fd, hdr, 10) != 10 { close(fd); return def_bmp }
@@ -757,19 +763,29 @@ fn ams_make_open_pi(u64 env, u64 service) -> u64 {
     return call_ptr(fn_call_so_a, env, pi_cls, m_ga, args)
 }
 
+fn ams_put_cmd(u64 c, u64 arg) {
+    u64 n = atomic_load(g_ams_count)
+    if n - atomic_load(g_ams_count + 8) >= 16 { return }
+    store64(g_ams_ring + (n & 15) * 16, c)
+    store64(g_ams_ring + (n & 15) * 16 + 8, arg)
+    atomic_store(g_ams_count, n + 1)
+}
+
+// The next command, 0 = there is none.
+fn ams_next_cmd(u64 out_arg) -> u64 {
+    u64 n = atomic_load(g_ams_count + 8)
+    if n == atomic_load(g_ams_count) { return 0 }
+    u64 c = load64(g_ams_ring + (n & 15) * 16)
+    store64(out_arg, load64(g_ams_ring + (n & 15) * 16 + 8))
+    atomic_store(g_ams_count + 8, n + 1)
+    return c
+}
+
 // JNI callback invoked by KrMediaCallback & KrAudioReceiver
 @export
 fn Java_org_heniokhos_KrMediaService_nativeOnMediaCmd(u64 env, u64 cls, u64 cmd, u64 arg) {
     u64 c = cmd & 0xFFFFFFFF
-    if c == 4 {
-        g_ams_seek_ms = arg
-        g_ams_cmd = 4
-    } else if c == 7 {
-        g_ams_focus_val = arg
-        g_ams_cmd = 7
-    } else if c == 1 || c == 2 || c == 3 || c == 5 || c == 6 {
-        g_ams_cmd = c
-    }
+    if c >= 1 && c <= 7 { ams_put_cmd(c, arg) }
 }
 
 // JNI callback invoked directly by org.heniokhos.KrMediaService.onStartCommand() on Main UI thread
@@ -811,7 +827,7 @@ fn Java_org_heniokhos_KrMediaService_nativeOnStart(u64 env, u64 svc_cls, u64 ser
                 cmd = call_ptr(fn_call_int_a, env, intent, m_gi, args) & 0xFFFFFFFF
             }
             if cmd == 1 || cmd == 2 || cmd == 3 {
-                g_ams_cmd = cmd
+                ams_put_cmd(cmd, 0)
                 if cmd == 2 { g_ams_playing = 1 - g_ams_playing }
                 else { g_ams_playing = 1 }
             } else {
@@ -1048,15 +1064,14 @@ fn Java_org_heniokhos_KrMediaService_nativeOnStart(u64 env, u64 svc_cls, u64 ser
 }
 
 // Called from SpicyRift audio thread whenever track, play/pause, or seek state changes.
-fn ams_sync_notification(u64 activity, u64 title_cstr, u64 path_cstr, u64 is_playing, u64 pos_ms, u64 dur_ms) {
-    if activity == 0 { return }
+// `vm` and the application context `clazz` last as long as the process; the activity may be gone by now.
+fn ams_sync_notification(u64 vm, u64 clazz, u64 title_cstr, u64 path_cstr, u64 is_playing, u64 pos_ms, u64 dur_ms) {
+    pthread_mutex_lock(g_ui_lock)
     if g_ams_path_buf == 0 { g_ams_path_buf = malloc(512) }
     if g_ams_path_buf != 0 && path_cstr != 0 { ams_strcpy(g_ams_path_buf, path_cstr, 510) }
-    g_ams_sdk    = load32(activity + 48)
+    pthread_mutex_unlock(g_ui_lock)
     g_ams_pos_ms = pos_ms
     g_ams_dur_ms = dur_ms
-    u64 vm    = load64(activity + 8)
-    u64 clazz = load64(activity + 24)
     if vm == 0 || clazz == 0 { return }
 
     u64 vm_tbl = load64(vm)
@@ -1135,10 +1150,7 @@ fn ams_sync_notification(u64 activity, u64 title_cstr, u64 path_cstr, u64 is_pla
     call_ptr(fn_detach, vm)
 }
 
-fn ams_stop_service(u64 activity) {
-    if activity == 0 { return }
-    u64 vm    = load64(activity + 8)
-    u64 clazz = load64(activity + 24)
+fn ams_stop_service(u64 vm, u64 clazz) {
     if vm == 0 || clazz == 0 { return }
 
     u64 vm_tbl = load64(vm)

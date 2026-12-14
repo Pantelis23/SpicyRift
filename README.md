@@ -66,6 +66,13 @@ make win
 make fat
 kr ./spicy_player.krbo         # Linux
 kr-win-x64.exe spicy_player.krbo  # Windows
+
+# Android APK (needs krc 2.12.1), signed with your own key; git ignores the folder keys/
+mkdir -p keys && krc --apk-keygen=keys/spicyrift.key    # once; keep a copy, updates need the same key
+make apk                                                # SPICYRIFT_APK_KEY=<file> names another one
+
+# Tests of the player without its window (Linux x86_64)
+make check
 ```
 
 ### Automatic Whisper Lyrics Sync (Optional)

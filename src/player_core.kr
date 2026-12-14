@@ -17,12 +17,14 @@ import "font_data_24.kr"
 //   0x0020: anim_scroll_fp (i64)
 //   0x0028: anim_active    (i64)
 //   0x0030: anim_inited    (u64)
+//   0x0038: q_repeat       (u64)
+//   0x0040: q_gen          (u64) odd while tracks move; another thread reads a path with kr_queue_copy_path
 //   0x0080: pal_cur[9]     (9 * i64)
 //   0x0100: pal_tgt[9]     (9 * i64)
 //   0x0200: q_order[128]   (128 * u64)
 //   0x0600: q_dur_ms[128]  (128 * u64)
 //   0x0A00: lyr_time[256]  (256 * u64)
-//   0x1200: lyr_flags[256] (256 * u64)
+//   0x1200: lyr_flags[256] (256 * u64) 1 = timed by hand in sync mode
 //   0x1A00: q_titles       (128 * 256 bytes)
 //   0x9A00: q_paths        (128 * 256 bytes)
 //   0x11A00: q_lrc_paths   (128 * 256 bytes)
@@ -156,6 +158,7 @@ fn kr_queue_clear(u64 st) {
     store64(st + 0x20, 0)
     store64(st + 0x28, 0)
     store64(st + 0x30, 0)
+    atomic_store(st + 0x40, atomic_load(st + 0x40) + 2)
     kr_set_palette_theme(st, 0)
 }
 
@@ -163,6 +166,9 @@ fn kr_queue_clear(u64 st) {
 fn kr_queue_add(u64 st, u64 title_ptr, u64 path_ptr, u64 lrc_ptr, u64 dur_ms) -> u64 {
     u64 cnt = load64(st + 0x00)
     if cnt >= 128 { return 0 }
+    u64 n = 0
+    while n < 256 && load8(path_ptr + n) != 0 { n = n + 1 }
+    if n >= 256 { return 0 }                              // cut short it would be another file, or none
     u64 id = cnt
     kr_strcpy_cap(st + 0x1A00 + id * 256, title_ptr, 256)
     kr_strcpy_cap(st + 0x9A00 + id * 256, path_ptr, 256)
@@ -170,7 +176,8 @@ fn kr_queue_add(u64 st, u64 title_ptr, u64 path_ptr, u64 lrc_ptr, u64 dur_ms) ->
     store64(st + 0x600 + id * 8, dur_ms)
     store64(st + 0x200 + id * 8, id)
     cnt = cnt + 1
-    store64(st + 0x00, cnt)
+    atomic_store(st + 0x00, cnt)
+    atomic_store(st + 0x40, atomic_load(st + 0x40) + 2)
     if cnt == 1 {
         store64(st + 0x08, 0)
         kr_update_palette_for_current(st)
@@ -290,21 +297,110 @@ fn kr_queue_move(u64 st, u64 slot, u64 dir) -> u64 {
     return 1
 }
 
+fn kr_copy256(u64 dst, u64 src) {
+    u64 i = 0
+    while i < 256 { store64(dst + i, load64(src + i)); i = i + 8 }
+}
+
+// Takes a track out. The ones after it move down by one, so that the ids are always 0..count-1.
 @export
 fn kr_queue_remove(u64 st, u64 slot) -> u64 {
     u64 cnt = load64(st + 0x00)
-    if cnt <= 1 || slot >= cnt { return 0 }
+    if slot >= cnt { return 0 }
+    u64 gone = load64(st + 0x200 + slot * 8)
+    atomic_store(st + 0x40, atomic_load(st + 0x40) + 1)
+    u64 t = gone
+    while t + 1 < cnt {
+        kr_copy256(st + 0x1A00 + t * 256, st + 0x1A00 + (t + 1) * 256)
+        kr_copy256(st + 0x9A00 + t * 256, st + 0x9A00 + (t + 1) * 256)
+        kr_copy256(st + 0x11A00 + t * 256, st + 0x11A00 + (t + 1) * 256)
+        store64(st + 0x600 + t * 8, load64(st + 0x600 + (t + 1) * 8))
+        t = t + 1
+    }
     u64 i = slot
     while i + 1 < cnt {
         store64(st + 0x200 + i * 8, load64(st + 0x200 + (i + 1) * 8))
         i = i + 1
     }
     cnt = cnt - 1
-    store64(st + 0x00, cnt)
+    i = 0
+    while i < cnt {
+        u64 id = load64(st + 0x200 + i * 8)
+        if id > gone { store64(st + 0x200 + i * 8, id - 1) }
+        i = i + 1
+    }
+    atomic_store(st + 0x00, cnt)
+    atomic_store(st + 0x40, atomic_load(st + 0x40) + 1)
     u64 cur = load64(st + 0x08)
-    if cur >= cnt { store64(st + 0x08, 0) }
-    else if slot < cur { store64(st + 0x08, cur - 1) }
+    if slot < cur { store64(st + 0x08, cur - 1) }
+    else if cur >= cnt { store64(st + 0x08, 0) }
+    if cnt == 0 { kr_lyrics_clear(st) }
     kr_update_palette_for_current(st)
+    return 1
+}
+
+// Changes with every track that is added or removed.
+fn kr_queue_gen(u64 st) -> u64 { return atomic_load(st + 0x40) }
+
+// Copies the path of track `tid` for another thread than the one that changes the queue. 0 = there is no such track.
+fn kr_queue_copy_path(u64 st, u64 tid, u64 out256) -> u64 {
+    while 1 == 1 {
+        u64 g = atomic_load(st + 0x40)
+        if (g & 1) == 0 {
+            u64 there = 0
+            if tid < atomic_load(st + 0x00) { there = 1; kr_copy256(out256, st + 0x9A00 + tid * 256) }
+            if atomic_load(st + 0x40) == g { return there }
+        }
+    }
+    return 0
+}
+
+fn kr_path_eq(u64 a, u64 b) -> u64 {
+    u64 i = 0
+    while i < 256 {
+        u64 c = load8(a + i)
+        if c != load8(b + i) { return 0 }
+        if c == 0 { return 1 }
+        i = i + 1
+    }
+    return 1
+}
+
+// The track with this path + 1. 0 = it is not in the queue (any more).
+fn kr_queue_find(u64 st, u64 path) -> u64 {
+    u64 i = 0
+    while i < load64(st + 0x00) {
+        if kr_path_eq(st + 0x9A00 + i * 256, path) != 0 { return i + 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+fn kr_queue_set_lrc(u64 st, u64 tid, u64 lrc_ptr) {
+    if tid < load64(st + 0x00) { kr_strcpy_cap(st + 0x11A00 + tid * 256, lrc_ptr, 256) }
+}
+
+// `path` with the extension `ext` (".lrc") in place of its own. 0 = that does not fit 256 bytes.
+fn kr_sibling(u64 out256, u64 path, u64 ext) -> u64 {
+    u64 n = 0
+    u64 dot = 0
+    while load8(path + n) != 0 {
+        if n >= 255 { store8(out256, 0); return 0 }
+        u64 c = load8(path + n)
+        store8(out256 + n, c)
+        if c == 46 { dot = n + 1 }
+        if c == 47 || c == 92 { dot = 0 }
+        n = n + 1
+    }
+    if dot > 0 { n = dot - 1 }
+    u64 k = 0
+    while load8(ext + k) != 0 {
+        if n + 1 >= 256 { store8(out256, 0); return 0 }
+        store8(out256 + n, load8(ext + k))
+        n = n + 1
+        k = k + 1
+    }
+    store8(out256 + n, 0)
     return 1
 }
 
@@ -445,6 +541,69 @@ fn kr_lyrics_push(u64 st, u64 t_ms, u64 flag, u64 text_ptr, u64 text_len) {
     store64(st + 0x18, idx + 1)
 }
 
+// Looks at the line of `buf` that begins at `pos`. 0 = it is no lyric; 1 = one with a time; 2 = one without.
+//   out: [0] where the next line begins  [1], [2] the line without the blanks around it  [3] its text
+//        [4] its time in ms  [5] the byte after the ']' of its time
+fn kr_lrc_line(u64 buf, u64 len, u64 pos, u64 out) -> u64 {
+    u64 line_start = pos
+    if pos == 0 && len >= 3 && load8(buf) == 0xEF && load8(buf + 1) == 0xBB && load8(buf + 2) == 0xBF {
+        line_start = 3                                    // the mark some editors put at the start of a UTF-8 file
+    }
+    while pos < len && load8(buf + pos) != 10 { pos = pos + 1 }
+    u64 line_end = pos
+    if pos < len { pos = pos + 1 }
+    store64(out + 0, pos)
+
+    while line_end > line_start {
+        u64 ch = load8(buf + line_end - 1)
+        if ch == 13 || ch == 32 || ch == 9 { line_end = line_end - 1 }
+        else { break }
+    }
+    while line_start < line_end {
+        u64 ch = load8(buf + line_start)
+        if ch == 32 || ch == 9 { line_start = line_start + 1 }
+        else { break }
+    }
+    store64(out + 8, line_start)
+    store64(out + 16, line_end)
+    store64(out + 24, line_start)
+    if line_start >= line_end { return 0 }
+
+    u64 llen = line_end - line_start
+    if llen >= 7 && load8(buf + line_start) == 91 &&
+       kr_is_digit(load8(buf + line_start + 1)) != 0 &&
+       kr_is_digit(load8(buf + line_start + 2)) != 0 &&
+       load8(buf + line_start + 3) == 58 &&
+       kr_is_digit(load8(buf + line_start + 4)) != 0 &&
+       kr_is_digit(load8(buf + line_start + 5)) != 0 {
+        u64 mins = (load8(buf + line_start + 1) - 48) * 10 + (load8(buf + line_start + 2) - 48)
+        u64 secs = (load8(buf + line_start + 4) - 48) * 10 + (load8(buf + line_start + 5) - 48)
+        u64 ms = 0
+        u64 p = line_start + 6
+        if p < line_end && (load8(buf + p) == 46 || load8(buf + p) == 58) {
+            p = p + 1
+            u64 d1 = 0; u64 d2 = 0; u64 d3 = 0
+            if p < line_end && kr_is_digit(load8(buf + p)) != 0 { d1 = load8(buf + p) - 48; p = p + 1 }
+            if p < line_end && kr_is_digit(load8(buf + p)) != 0 { d2 = load8(buf + p) - 48; p = p + 1 }
+            if p < line_end && kr_is_digit(load8(buf + p)) != 0 { d3 = load8(buf + p) - 48; p = p + 1 }
+            ms = d1 * 100 + d2 * 10 + d3
+        }
+        while p < line_end && load8(buf + p) != 93 { p = p + 1 }
+        if p < line_end && load8(buf + p) == 93 { p = p + 1 }
+        store64(out + 40, p)
+        while p < line_end && load8(buf + p) == 32 { p = p + 1 }
+        if p >= line_end { return 0 }
+        store64(out + 24, p)
+        store64(out + 32, (mins * 60 + secs) * 1000 + ms)
+        return 1
+    }
+    // Skip all [Verse 1]/[Chorus]/[ti:...] headers and (stage direction) lines -> raw lyrics only
+    u64 first = load8(buf + line_start)
+    u64 last = load8(buf + line_end - 1)
+    if (first == 91 && last == 93) || (first == 40 && last == 41) { return 0 }
+    return 2
+}
+
 @export
 fn kr_lyrics_parse(u64 st, u64 buf, u64 len, u64 dur_ms) -> u64 {
     kr_lyrics_clear(st)
@@ -452,59 +611,15 @@ fn kr_lyrics_parse(u64 st, u64 buf, u64 len, u64 dur_ms) -> u64 {
 
     u64 has_timestamps = 0
     u64 pos = 0
+    u64[6] ln
     while pos < len && load64(st + 0x18) < 256 {
-        u64 line_start = pos
-        while pos < len && load8(buf + pos) != 10 { pos = pos + 1 }
-        u64 line_end = pos
-        if pos < len && load8(buf + pos) == 10 { pos = pos + 1 }
-
-        while line_end > line_start {
-            u64 ch = load8(buf + line_end - 1)
-            if ch == 13 || ch == 32 || ch == 9 { line_end = line_end - 1 }
-            else { break }
-        }
-        while line_start < line_end {
-            u64 ch = load8(buf + line_start)
-            if ch == 32 || ch == 9 { line_start = line_start + 1 }
-            else { break }
-        }
-        if line_start >= line_end { continue }
-
-        u64 llen = line_end - line_start
-        if llen >= 7 && load8(buf + line_start) == 91 &&
-           kr_is_digit(load8(buf + line_start + 1)) != 0 &&
-           kr_is_digit(load8(buf + line_start + 2)) != 0 &&
-           load8(buf + line_start + 3) == 58 &&
-           kr_is_digit(load8(buf + line_start + 4)) != 0 &&
-           kr_is_digit(load8(buf + line_start + 5)) != 0 {
-            u64 mins = (load8(buf + line_start + 1) - 48) * 10 + (load8(buf + line_start + 2) - 48)
-            u64 secs = (load8(buf + line_start + 4) - 48) * 10 + (load8(buf + line_start + 5) - 48)
-            u64 ms = 0
-            u64 p = line_start + 6
-            if p < line_end && (load8(buf + p) == 46 || load8(buf + p) == 58) {
-                p = p + 1
-                u64 d1 = 0; u64 d2 = 0; u64 d3 = 0
-                if p < line_end && kr_is_digit(load8(buf + p)) != 0 { d1 = load8(buf + p) - 48; p = p + 1 }
-                if p < line_end && kr_is_digit(load8(buf + p)) != 0 { d2 = load8(buf + p) - 48; p = p + 1 }
-                if p < line_end && kr_is_digit(load8(buf + p)) != 0 { d3 = load8(buf + p) - 48; p = p + 1 }
-                ms = d1 * 100 + d2 * 10 + d3
-            }
-            while p < line_end && load8(buf + p) != 93 { p = p + 1 }
-            if p < line_end && load8(buf + p) == 93 { p = p + 1 }
-            while p < line_end && load8(buf + p) == 32 { p = p + 1 }
-            if p < line_end {
-                u64 total_ms = (mins * 60 + secs) * 1000 + ms
-                kr_lyrics_push(st, total_ms, 0, buf + p, line_end - p)
-                has_timestamps = 1
-            }
-        } else {
-            u64 first = load8(buf + line_start)
-            u64 last = load8(buf + line_end - 1)
-            // Skip all [Verse 1]/[Chorus]/[ti:...] headers and (stage direction) lines -> raw lyrics only
-            if (first == 91 && last == 93) || (first == 40 && last == 41) {
-                continue
-            }
-            kr_lyrics_push(st, 0, 0, buf + line_start, llen)
+        u64 kind = kr_lrc_line(buf, len, pos, ln)
+        pos = ln[0]
+        if kind == 1 {
+            kr_lyrics_push(st, ln[4], 0, buf + ln[3], ln[2] - ln[3])
+            has_timestamps = 1
+        } else if kind == 2 {
+            kr_lyrics_push(st, 0, 0, buf + ln[1], ln[2] - ln[1])
         }
     }
 
@@ -541,6 +656,95 @@ fn kr_lyrics_parse(u64 st, u64 buf, u64 len, u64 dur_ms) -> u64 {
     return lcnt
 }
 
+fn kr_lrc_put_ts(u64 out, u64 o, i64 ms, u64 open_ch, u64 close_ch) -> u64 {
+    if ms < 0 { ms = 0 }
+    if ms > 5999990 { ms = 5999990 }                      // 99:59.99, two digits are all that the format has
+    u64 m = ms / 60000
+    u64 s = (ms / 1000) % 60
+    u64 cs = (ms % 1000) / 10
+    store8(out + o + 0, open_ch)
+    store8(out + o + 1, 48 + m / 10)
+    store8(out + o + 2, 48 + m % 10)
+    store8(out + o + 3, 58)
+    store8(out + o + 4, 48 + s / 10)
+    store8(out + o + 5, 48 + s % 10)
+    store8(out + o + 6, 46)
+    store8(out + o + 7, 48 + cs / 10)
+    store8(out + o + 8, 48 + cs % 10)
+    store8(out + o + 9, close_ch)
+    return o + 10
+}
+
+// How many lines have been timed by hand since the lyrics were loaded.
+fn kr_lyrics_timed(u64 st) -> u64 {
+    u64 n = 0
+    u64 i = 0
+    while i < load64(st + 0x18) {
+        if load64(st + 0x1200 + i * 8) != 0 { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// What kr_lrc_retime needs at most.
+fn kr_lrc_retime_cap(u64 len) -> u64 { return len * 2 + 4096 }
+
+// Writes the text `src`, which the lyrics were parsed from, with the times they have now. Only the times that were set
+// by hand change, and the word times of such a line move along with it. Everything else stays byte for byte. In a text
+// without any times every line gets one. Returns the length.
+fn kr_lrc_retime(u64 st, u64 src, u64 len, u64 out) -> u64 {
+    u64[6] ln
+    u64 timed = 0
+    u64 pos = 0
+    u64 idx = 0
+    while pos < len && idx < 256 {
+        u64 kind = kr_lrc_line(src, len, pos, ln)
+        pos = ln[0]
+        if kind == 1 { timed = 1 }
+        if kind != 0 { idx = idx + 1 }
+    }
+
+    u64 o = 0
+    idx = 0
+    pos = 0
+    while pos < len {
+        u64 line = pos
+        u64 kind = kr_lrc_line(src, len, pos, ln)
+        pos = ln[0]
+        u64 i = line
+        if kind != 0 && idx < load64(st + 0x18) {
+            i64 now = load64(st + 0xA00 + idx * 8)
+            u64 by_hand = load64(st + 0x1200 + idx * 8)
+            idx = idx + 1
+            if by_hand != 0 || timed == 0 {
+                while i < ln[1] { store8(out + o, load8(src + i)); o = o + 1; i = i + 1 }
+                o = kr_lrc_put_ts(out, o, now, 91, 93)
+                if kind == 1 {
+                    i64 move = (now / 10) * 10 - ln[4]
+                    i = ln[5]
+                    while i < ln[2] {
+                        u64 c = load8(src + i)
+                        if c == 60 {
+                            i64 was = kr_parse_ts_tag(src, i + 1, ln[2], 62)
+                            if was >= 0 {
+                                o = kr_lrc_put_ts(out, o, was + move, 60, 62)
+                                while load8(src + i) != 62 { i = i + 1 }
+                                i = i + 1
+                                continue
+                            }
+                        }
+                        store8(out + o, c)
+                        o = o + 1
+                        i = i + 1
+                    }
+                }
+            }
+        }
+        while i < pos { store8(out + o, load8(src + i)); o = o + 1; i = i + 1 }
+    }
+    return o
+}
+
 @export
 fn kr_lyrics_count(u64 st) -> u64 { return load64(st + 0x18) }
 
@@ -560,6 +764,7 @@ fn kr_lyrics_time_ms(u64 st, u64 idx) -> u64 {
 fn kr_lyrics_set_time_ms(u64 st, u64 idx, u64 t_ms) {
     if idx < load64(st + 0x18) {
         store64(st + 0xA00 + idx * 8, t_ms)
+        store64(st + 0x1200 + idx * 8, 1)
     }
 }
 

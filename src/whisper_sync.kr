@@ -1175,6 +1175,7 @@ fn ws_open_model_any(u64 st_ctx, u64 mp3_path) -> i64 {
 fn kr_whisper_sync_track(u64 mp3_path, u64 txt_path, u64 out_lrc_path) -> i64 {
     // 1. Open Whisper tiny.en safetensors + vocab.json (cwd -> <exe_dir> -> <parent_of_tracks>)
     u64 st_ctx = ws_mmap(4096)
+    if st_ctx == 0 { return 0 - 1 }
     if ws_open_model_any(st_ctx, mp3_path) < 0 {
         ws_munmap(st_ctx, 4096)
         return 0 - 1
@@ -1187,7 +1188,7 @@ fn kr_whisper_sync_track(u64 mp3_path, u64 txt_path, u64 out_lrc_path) -> i64 {
     u64 sbuf = st_ctx + 256
     u64 mbuf = rt_read_whole_file(mp3_path, sbuf)
     u64 msz  = load64(sbuf)
-    if mbuf == 0 || msz == 0 { ws_st_close(st_ctx); return 0 - 3 }
+    if mbuf == 0 || msz == 0 { ws_munmap(mbuf, 16); ws_munmap(ht, 131072*16); ws_munmap(vpool, vpool_sz); ws_st_close(st_ctx); ws_munmap(st_ctx, 4096); return 0 - 3 }
 
     u64 dec = ws_mmap(65536)
     u64 pcm = ws_mmap(8192)
@@ -1195,6 +1196,11 @@ fn kr_whisper_sync_track(u64 mp3_path, u64 txt_path, u64 out_lrc_path) -> i64 {
     u64 wav_cap = 9600000
     u64 wav = ws_mmap(wav_cap * 4)
     u64 wav_len = 0
+    if dec == 0 || pcm == 0 || wav == 0 {
+        ws_munmap(mbuf, msz + 16); ws_munmap(dec, 65536); ws_munmap(pcm, 8192); ws_munmap(wav, wav_cap * 4)
+        ws_munmap(ht, 131072*16); ws_munmap(vpool, vpool_sz); ws_st_close(st_ctx); ws_munmap(st_ctx, 4096)
+        return 0 - 2
+    }
     kr_mp3_init(dec)
 
     u64 off = 0
@@ -1235,27 +1241,29 @@ fn kr_whisper_sync_track(u64 mp3_path, u64 txt_path, u64 out_lrc_path) -> i64 {
         }
         off = off + 1
     }
-    ws_munmap(mbuf, msz); ws_munmap(dec, 65536); ws_munmap(pcm, 8192)
+    ws_munmap(mbuf, msz + 16); ws_munmap(dec, 65536); ws_munmap(pcm, 8192)
 
     // 3. Read & parse .txt lines + words
     u64 tbuf = rt_read_whole_file(txt_path, sbuf)
     u64 tsz  = load64(sbuf)
-    if tbuf == 0 || tsz == 0 { ws_munmap(wav, wav_cap*4); ws_st_close(st_ctx); return 0 - 4 }
+    if tbuf == 0 || tsz == 0 { ws_munmap(tbuf, 16); ws_munmap(wav, wav_cap*4); ws_munmap(ht, 131072*16); ws_munmap(vpool, vpool_sz); ws_st_close(st_ctx); ws_munmap(st_ctx, 4096); return 0 - 4 }
     store8(tbuf + tsz, 0)
 
-    // Parse up to 128 lines, 1024 words total
-    u64 meta = ws_mmap(128 * 1024)
-    u64 line_wstart = meta                  // 128 * u64
-    u64 line_wcount = meta + 1024           // 128 * u64
-    u64 word_ptr    = meta + 2048           // 1024 * u64
-    u64 word_len    = meta + 10240          // 1024 * u64
-    u64 word_ms     = meta + 18432          // 1024 * u64 (output aligned start ms)
-    u64 word_end_ms = meta + 26624          // 1024 * u64
+    // Parse up to 256 lines (what the player shows), 4096 words total
+    u64 meta_sz     = 4096 + 5 * 32768
+    u64 meta        = ws_mmap(meta_sz)
+    u64 line_wstart = meta                  // 256 * u64
+    u64 line_wcount = meta + 2048           // 256 * u64
+    u64 word_ptr    = meta + 4096           // 4096 * u64
+    u64 word_len    = word_ptr + 32768      // 4096 * u64
+    u64 word_ms     = word_len + 32768      // 4096 * u64 (output aligned start ms)
+    u64 word_end_ms = word_ms + 32768       // 4096 * u64
+    u64 word_t0     = word_end_ms + 32768   // 4096 * u64 (first token index of each word in its window)
     u64 n_lines = 0
     u64 n_words = 0
 
     u64 p = 0
-    while p < tsz && n_lines < 128 {
+    while meta != 0 && p < tsz && n_lines < 256 {
         while p < tsz && (load8(tbuf+p)==32 || load8(tbuf+p)==13 || load8(tbuf+p)==10 || load8(tbuf+p)==9) { p = p + 1 }
         if p >= tsz { break }
         u64 ls = p
@@ -1268,7 +1276,7 @@ fn kr_whisper_sync_track(u64 mp3_path, u64 txt_path, u64 out_lrc_path) -> i64 {
             store64(line_wstart + n_lines * 8, n_words)
             u64 wc = 0
             u64 q = ls
-            while q < le && n_words < 1024 {
+            while q < le && n_words < 4096 {
                 while q < le && load8(tbuf+q) == 32 { q = q + 1 }
                 if q >= le { break }
                 u64 ws_p = q
@@ -1291,7 +1299,8 @@ fn kr_whisper_sync_track(u64 mp3_path, u64 txt_path, u64 out_lrc_path) -> i64 {
     u64 work    = ws_mmap(28 * 1024 * 1024)
     u64 tok_buf = ws_mmap(4096)
     u64 tok_fr  = ws_mmap(4096)
-    u64 word_t0 = ws_mmap(4096) // first token index of each word in window
+    u64 rc = 0
+    if meta == 0 || mel == 0 || enc_out == 0 || work == 0 || tok_buf == 0 || tok_fr == 0 { rc = 1; n_lines = 0; n_words = 0 }
 
     u64 win_start_ms = 0
     u64 cur_line = 0
@@ -1312,14 +1321,28 @@ fn kr_whisper_sync_track(u64 mp3_path, u64 txt_path, u64 out_lrc_path) -> i64 {
         while li < end_line {
             u64 ws0 = load64(line_wstart + li * 8)
             u64 wc  = load64(line_wcount + li * 8)
+            u64 line_M = M
+            u64 full = 0
             u64 wi = 0
-            while wi < wc && M < 200 {
+            while wi < wc {
                 u64 gwi = ws0 + wi
-                store64(word_t0 + gwi * 8, M - 2)
-                u64 added = ws_tokenize_word(ht, load64(word_ptr + gwi * 8), load64(word_len + gwi * 8),
+                u64 added = 0
+                if full == 0 {
+                    // The decoder takes 256 tokens, and a word can be 122 of them: tok_buf has room for one too many
+                    added = ws_tokenize_word(ht, load64(word_ptr + gwi * 8), load64(word_len + gwi * 8),
                                              st_ctx + 512, tok_buf + M * 8)
+                    if M + added > 240 { full = 1; added = 0 }
+                }
+                if full == 0 || wi == 0 { store64(word_t0 + gwi * 8, M - 2) }
+                else { store64(word_t0 + gwi * 8, load64(word_t0 + (gwi - 1) * 8)) }
                 M = M + added
                 wi = wi + 1
+            }
+            if full != 0 {
+                // This line waits for the next window, unless it is the first: then its last words get the time of
+                // the last one that fitted.
+                if li > cur_line { M = line_M; end_line = li } else { end_line = li + 1 }
+                break
             }
             li = li + 1
         }
@@ -1380,8 +1403,14 @@ fn kr_whisper_sync_track(u64 mp3_path, u64 txt_path, u64 out_lrc_path) -> i64 {
     }
 
     // 5. Write Enhanced LRC (.lrc)
-    u64 obuf = ws_mmap(65536)
-    if obuf != 0 {
+    u64 osz = 4096
+    wi = 0
+    while wi < n_words { osz = osz + load64(word_len + wi * 8) + 11; wi = wi + 1 }
+    osz = osz + n_lines * 21
+    u64 obuf = ws_mmap(osz)
+    if obuf == 0 || n_lines == 0 { rc = 1 }
+    else if rt_file_exists(out_lrc_path) != 0 { rc = 1 }      // timed by hand meanwhile
+    else {
         u64 op = 0
         u64 li = 0
         while li < n_lines {
@@ -1403,15 +1432,16 @@ fn kr_whisper_sync_track(u64 mp3_path, u64 txt_path, u64 out_lrc_path) -> i64 {
             store8(obuf + op, 10); op = op + 1
             li = li + 1
         }
-        rt_write_whole_file(out_lrc_path, obuf, op)
-        ws_munmap(obuf, 65536)
+        if rt_write_whole_file(out_lrc_path, obuf, op) != 0 { rc = 1 }
     }
+    ws_munmap(obuf, osz)
 
     // Cleanup all mmaps
     ws_munmap(mel, 80*3000*4+4096); ws_munmap(enc_out, 1500*384*4+4096)
-    ws_munmap(work, 28*1024*1024); ws_munmap(tok_buf, 4096); ws_munmap(tok_fr, 4096); ws_munmap(word_t0, 4096)
-    ws_munmap(meta, 128*1024); ws_munmap(tbuf, tsz+16); ws_munmap(wav, wav_cap*4)
+    ws_munmap(work, 28*1024*1024); ws_munmap(tok_buf, 4096); ws_munmap(tok_fr, 4096)
+    ws_munmap(meta, meta_sz); ws_munmap(tbuf, tsz+16); ws_munmap(wav, wav_cap*4)
     ws_munmap(ht, 131072*16); ws_munmap(vpool, vpool_sz)
     ws_st_close(st_ctx); ws_munmap(st_ctx, 4096)
+    if rc != 0 { return 0 - 5 }
     return 0
 }

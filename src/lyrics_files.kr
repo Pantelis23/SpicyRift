@@ -1,0 +1,83 @@
+// src/lyrics_files.kr -- loading the lyrics files, and saving the times set by hand (the desktop players)
+//
+// The shell provides rt_read_whole_file, rt_write_whole_file, rt_mmap and rt_munmap.
+//   rt + 0xE0: the text the lyrics were parsed from   rt + 0xE8: its length   rt + 0xF0: what was mapped for it
+//   rt + 0x1000: what auto_sync.kr shares with its thread
+
+fn rt_drop_lyrics(u64 rt) {
+    kr_lyrics_clear(load64(rt + 0x30))
+    if load64(rt + 0xE0) != 0 { rt_munmap(load64(rt + 0xE0), load64(rt + 0xF0)) }
+    store64(rt + 0xE0, 0)
+    store64(rt + 0xE8, 0)
+    store64(rt + 0xF0, 0)
+}
+
+// Shows this text, and keeps it: sync mode writes it back with the new times.
+fn rt_use_lyrics(u64 rt, u64 buf, u64 len, u64 cap) {
+    rt_drop_lyrics(rt)
+    store64(rt + 0xE0, buf)
+    store64(rt + 0xE8, len)
+    store64(rt + 0xF0, cap)
+    kr_lyrics_parse(load64(rt + 0x30), buf, len, load64(rt + 0x98))
+}
+
+fn rt_use_lyrics_file(u64 rt, u64 path) -> u64 {
+    if path == 0 || load8(path) == 0 { return 0 }
+    u64[1] sz
+    sz[0] = 0
+    u64 buf = rt_read_whole_file(path, sz)
+    if buf == 0 { return 0 }
+    if sz[0] == 0 || sz[0] >= 512 * 1024 { rt_munmap(buf, sz[0] + 16); return 0 }
+    rt_use_lyrics(rt, buf, sz[0], sz[0] + 16)
+    return 1
+}
+
+// The lyrics of track `tid`, or else those inside the mp3. The duration (rt + 0x98) is known by now.
+fn rt_load_lyrics(u64 rt, u64 tid, u64 mp3, u64 mp3_len) {
+    u64 st = load64(rt + 0x30)
+    rt_drop_lyrics(rt)
+    rt_use_lyrics_file(rt, kr_queue_lrc_path(st, tid))
+    if kr_lyrics_count(st) == 0 {
+        u64 ubuf = rt_mmap(65536)
+        if ubuf == 0 { return }
+        u64 ulen = kr_id3_extract_uslt(mp3, mp3_len, ubuf, 65500)
+        if ulen > 0 { rt_use_lyrics(rt, ubuf, ulen, 65536) } else { rt_munmap(ubuf, 65536) }
+    }
+}
+
+// Writes the times set in sync mode to the .lrc beside the track. 0 = that failed; the times are kept for another try.
+fn rt_save_current_lrc(u64 rt) -> u64 {
+    u64 st = load64(rt + 0x30)
+    u64 src = load64(rt + 0xE0)
+    u64 len = load64(rt + 0xE8)
+    if kr_queue_count(st) == 0 || src == 0 || kr_lyrics_timed(st) == 0 { return 1 }
+    u64 tid = kr_queue_slot_track(st, kr_queue_cur_slot(st))
+    u8[256] lrc
+    if kr_sibling(lrc, kr_queue_path(st, tid), ".lrc") == 0 { return 0 }
+    u64 cap = kr_lrc_retime_cap(len)
+    u64 out = rt_mmap(cap)
+    if out == 0 { return 0 }
+    u64 n = kr_lrc_retime(st, src, len, out)
+    if rt_write_whole_file(lrc, out, n) != 0 { rt_munmap(out, cap); return 0 }
+    kr_queue_set_lrc(st, tid, lrc)
+    rt_use_lyrics(rt, out, n, cap)
+    return 1
+}
+
+// Nothing is left in the queue: forgets the track that was loaded, or play would go on with it.
+fn rt_unload_track(u64 rt) {
+    rt_drop_lyrics(rt)
+    kr_lock(rt + 0x28)
+    u64 raw  = load64(rt + 0x68)
+    u64 rlen = load64(rt + 0x70)
+    u64 offs = load64(rt + 0x78)
+    store64(rt + 0x08, 0)
+    u64 o = 0x68
+    while o <= 0x88 { store64(rt + o, 0); o = o + 8 }
+    store64(rt + 0x98, 0)
+    store64(rt + 0xA0, 0)
+    store64(rt + 0xA8, 0)
+    kr_unlock(rt + 0x28)
+    rt_munmap(raw, rlen)
+    rt_munmap(offs, 65536 * 4)
+}

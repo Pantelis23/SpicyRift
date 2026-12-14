@@ -2,6 +2,23 @@
 
 All notable changes to **SpicyRift** are documented in this file.
 
+## Unreleased
+
+### Fixed
+- **Saving lyrics:** a `.lrc` is written whole or not at all. A full disk or a crash leaves the old file, a read-only one is not replaced, and `COULD NOT SAVE THE .lrc FILE` says so. Saving keeps permissions, links and the file's other names.
+- **SYNC mode:** only the lines that were timed change. Word times move with their line, and tags and lines that are not shown stay as they were. Changes are saved before the player goes on to the next track, and a saved `.lrc` is used right away instead of after a restart.
+- **Queue:** removing a track no longer leaves another track's lyrics or path behind. A path that is too long is left out instead of being cut off. `×` on the last track stops it instead of starting it again.
+- **Lyrics files:** the mark that some editors put at the start of a file is not shown as a line. On Android, `.flac` and `.opus` tracks find their lyrics.
+- **Windows and the fat binary:** a track that cannot be loaded no longer plays or shows the one before it.
+- **Automatic lyrics sync:** tracks that were added later are synced too. Very long lyrics no longer overflow its buffers, and a `.lrc` that was made meanwhile is not overwritten.
+- **Android:** the window, the input queue and the activity are used under one lock, so that rotating or leaving the app no longer races with drawing. Commands from the notification and headset are not lost when several come at once.
+
+### Changed
+- **APK signing:** the APK is signed with your own key, `keys/spicyrift.key` or `SPICYRIFT_APK_KEY`, instead of one that everybody can read. **Android does not install it over version 0.2.1 or older: uninstall that one first.**
+
+### Added
+- `make check` runs the player without its window and checks the queue, the lyrics, saving and the automatic sync.
+
 ## [0.2.1] - 2026-12-03
 
 ### Fixed

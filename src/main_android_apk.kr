@@ -13,6 +13,8 @@ import "fb_renderer.kr"
 import "app_ui.kr"
 import "media_extras.kr"
 import "whisper_sync.kr"
+import "auto_sync.kr"
+import "save_over.kr"
 import "android_mediandk.kr"
 import "android_media_svc.kr"
 
@@ -26,36 +28,54 @@ extern fn ANativeWindow_getWidth(u64 window) -> u64
 extern fn ANativeWindow_getHeight(u64 window) -> u64
 extern fn AInputQueue_attachLooper(u64 queue, u64 looper, u64 ident, u64 callback, u64 data)
 extern fn AInputQueue_detachLooper(u64 queue)
-extern fn AInputQueue_getEvent(u64 queue, u64 out_event_ptr) -> i64
-extern fn AInputQueue_preDispatchEvent(u64 queue, u64 event) -> i64
+// What is an int in C is i32 here: the other half of the register may hold anything.
+extern fn AInputQueue_getEvent(u64 queue, u64 out_event_ptr) -> i32
+extern fn AInputQueue_preDispatchEvent(u64 queue, u64 event) -> i32
 extern fn AInputQueue_finishEvent(u64 queue, u64 event, u64 handled)
 extern fn AInputEvent_getType(u64 event) -> u64
 extern fn AMotionEvent_getAction(u64 event) -> u64
 extern fn AMotionEvent_getX(u64 event, u64 ptr_idx) -> f32
 extern fn AMotionEvent_getY(u64 event, u64 ptr_idx) -> f32
 extern fn ALooper_prepare(u64 opts) -> u64
-extern fn ALooper_pollOnce(i64 timeout_ms, u64 out_fd, u64 out_events, u64 out_data) -> i64
+extern fn ALooper_pollOnce(i64 timeout_ms, u64 out_fd, u64 out_events, u64 out_data) -> i32
 extern fn dlopen(u64 filename, u64 flags) -> u64
 extern fn dlsym(u64 handle, u64 symbol) -> u64
 
 extern fn malloc(u64 sz) -> u64
 extern fn free(u64 ptr)
 extern fn mmap(u64 addr, u64 len, u64 prot, u64 flags, i64 fd, u64 off) -> i64
-extern fn munmap(u64 addr, u64 len) -> i64
-extern fn open(u64 path, u64 flags, u64 mode) -> i64
+extern fn munmap(u64 addr, u64 len) -> i32
+extern fn open(u64 path, u64 flags, u64 mode) -> i32
 extern fn read(i64 fd, u64 buf, u64 count) -> i64
 extern fn write(i64 fd, u64 buf, u64 count) -> i64
-extern fn close(i64 fd) -> i64
+extern fn close(i64 fd) -> i32
+extern fn fsync(i64 fd) -> i32
+extern fn ftruncate(i64 fd, i64 len) -> i32
+extern fn fchmod(i64 fd, u64 mode) -> i32
+extern fn fstat(i64 fd, u64 st) -> i32
+extern fn stat(u64 path, u64 st) -> i32
+extern fn rename(u64 oldp, u64 newp) -> i32
+extern fn unlink(u64 path) -> i32
+extern fn access(u64 path, u64 how) -> i32
+extern fn realpath(u64 path, u64 out) -> u64
+extern fn pthread_mutex_lock(u64 m) -> i32
+extern fn pthread_mutex_unlock(u64 m) -> i32
+extern fn pthread_detach(u64 tid) -> i32
 extern fn lseek(i64 fd, i64 off, u64 whence) -> i64
 extern fn opendir(u64 path) -> u64
 extern fn readdir(u64 dirp) -> u64
-extern fn closedir(u64 dirp) -> i64
-extern fn clock_gettime(u64 clk_id, u64 ts) -> i64
-extern fn usleep(u64 usec) -> i64
-extern fn pthread_create(u64 tid_out, u64 attr, u64 start_fn, u64 arg) -> i64
+extern fn closedir(u64 dirp) -> i32
+extern fn clock_gettime(u64 clk_id, u64 ts) -> i32
+extern fn usleep(u64 usec) -> i32
+extern fn pthread_create(u64 tid_out, u64 attr, u64 start_fn, u64 arg) -> i32
 
 // ---- Shared NativeActivity State ----
-static u64 g_activity     = 0
+// Guards what the UI thread of Android, the render thread and the audio thread share: the activity, its window and input
+// queue, and the player state. A window or a queue is not used any more once its on_..._destroyed has returned.
+static u64[8] g_ui_lock       // a pthread_mutex_t: 40 bytes, all zero = unlocked
+static u64 g_activity     = 0 // 0 when there is none; playback goes on without it
+static u64 g_vm           = 0 // the Java VM and the application context last as long as the process
+static u64 g_app_ctx      = 0
 static u64 g_fullscreen   = 0
 static u64 g_window       = 0
 static u64 g_win_gen      = 0
@@ -64,8 +84,8 @@ static u64 g_attached_iq  = 0
 static u64 g_looper       = 0
 static u64 g_running      = 0
 static u64 g_paused_bg    = 0
-static u64 g_ext_dir      = 0
-static u64 g_int_dir      = 0
+static u8[512] g_ext_dir
+static u8[512] g_int_dir
 
 // Canvas geometry (logical UI + safe-area insets + physical touch dimensions)
 static u64 g_ui_w         = 720
@@ -88,9 +108,9 @@ static u64 g_track_ended  = 0
 static u64 g_seek_req     = 0
 static u64 g_seek_ms      = 0
 static u64 g_reload_req     = 0
-static u64 g_lrc_reload     = 0
+static u64 g_unload_req     = 0
+static u64[8] g_sync          // what auto_sync.kr shares with its thread
 static u64 g_use_mdk        = 0
-static u64 g_whisper_active = 0
 static u64 g_touch_logged   = 0
 static u64 g_notif_dirty    = 0
 static u64 g_rescan_req     = 0
@@ -292,18 +312,53 @@ fn rt_read_whole_file(u64 path, u64 out_sz) -> u64 {
     return buf
 }
 
-fn rt_write_whole_file(u64 path, u64 buf, u64 len) -> i64 {
-    // O_WRONLY|O_CREAT|O_TRUNC = 0x241 (Linux/Android)
-    i64 fd = open(path, 0x241, 0x1A4)
-    if fd < 0 { return 0 - 1 }
-    u64 sent = 0
-    while sent < len {
-        i64 n = write(fd, buf + sent, len - sent)
-        if n <= 0 { close(fd); return 0 - 1 }
-        sent = sent + n
-    }
-    close(fd)
+fn rt_strcpy(u64 dst, u64 src, u64 cap) -> u64 { return sp_strcpy(dst, src, cap) }
+fn rt_strcat(u64 dst, u64 off, u64 src, u64 cap) -> u64 { return sp_strcat(dst, off, src, cap) }
+
+fn lx_open(u64 path, u64 flags, u64 mode) -> i64 { return open(path, flags, mode) }
+fn lx_read(i64 fd, u64 buf, u64 n) -> i64 { return read(fd, buf, n) }
+fn lx_write(i64 fd, u64 buf, u64 n) -> i64 { return write(fd, buf, n) }
+fn lx_lseek(i64 fd, i64 off, u64 whence) -> i64 { return lseek(fd, off, whence) }
+fn lx_close(i64 fd) -> i64 { return close(fd) }
+fn lx_fsync(i64 fd) -> i64 { return fsync(fd) }
+fn lx_ftruncate(i64 fd, u64 n) -> i64 { return ftruncate(fd, n) }
+// The files on /sdcard have the permissions that Android gives them, and refuse any others.
+fn lx_fchmod(i64 fd, u64 mode) -> i64 { fchmod(fd, mode); return 0 }
+fn lx_rename(u64 oldp, u64 newp) -> i64 { return rename(oldp, newp) }
+fn lx_unlink(u64 path) -> i64 { return unlink(path) }
+fn lx_access(u64 path, u64 how) -> i64 { return access(path, how) }
+fn lx_owned(i64 fd, u64 uid, u64 gid) -> u64 {
+    u8[256] st
+    if fstat(fd, st) != 0 || load32(st + 24) != uid || load32(st + 28) != gid { return 0 }
+    return 1
+}
+fn lx_real(u64 path, u64 out1024, u64 out4) -> u64 {
+    u8[256] st
+    if stat(path, st) != 0 { return 0 }
+    u64 full = realpath(path, 0)
+    if full == 0 { return 0 }
+    u64 n = sp_strcpy(out1024, full, 1024)
+    free(full)
+    if n >= 1000 { return 0 }
+    store64(out4 + 0, load32(st + 16) & 0xFFF)            // st_mode
+    store64(out4 + 8, load32(st + 20))                    // st_nlink
+    store64(out4 + 16, load32(st + 24))                   // st_uid
+    store64(out4 + 24, load32(st + 28))                   // st_gid
+    return 1
+}
+
+fn rt_write_whole_file(u64 path, u64 buf, u64 len) -> i64 { return save_file(path, buf, len) }
+
+fn rt_file_exists(u64 path) -> u64 {
+    if access(path, 4) == 0 { return 1 }
     return 0
+}
+
+fn rt_nap(u64 ms) { usleep(ms * 1000) }
+
+fn rt_sync_note(u64 _mp3, u64 ok) {
+    if ok != 0 { sp_log("Whisper tiny.en sync COMPLETE! Enhanced .lrc written!") }
+    else { sp_log("Whisper tiny.en model not found or sync failed (push models/whisper-tiny.en/ to app files/)") }
 }
 
 fn rt_mp3_bitrate(u64 idx) -> u64 { return sp_mp3_br(idx) }
@@ -375,8 +430,7 @@ fn sp_aaudio_ensure(u64 rate) {
 }
 
 fn sp_at_get_env() -> u64 {
-    if g_activity == 0 { return 0 }
-    u64 vm = load64(g_activity + 8)
+    u64 vm = g_vm
     if vm == 0 { return 0 }
     u64 vmt = load64(vm)
     u64 fn_attach = load64(vmt + 4 * 8)
@@ -434,8 +488,8 @@ fn sp_at_ensure(u64 rate) {
         store64(args + 0, rate)
         store64(args + 8, 12) // CHANNEL_OUT_STEREO
         store64(args + 16, 2) // ENCODING_PCM_16BIT
-        i64 mb = call_ptr(fn_call_si_a, env, at_cls, m_min, args)
-        if mb > 16384 { min_buf = mb }
+        u64 mb = call_ptr(fn_call_si_a, env, at_cls, m_min, args) & 0xFFFFFFFF
+        if mb > 16384 && mb < 0x1000000 { min_buf = mb }          // an error is negative
     }
     u64 m_init = call_ptr(fn_get_mid, env, at_cls, "<init>", "(IIIIII)V")
     if m_init != 0 {
@@ -630,13 +684,9 @@ fn sp_add_mp3(u64 rt, u64 full_path) {
     if sp_queue_has_path(st, full_path) != 0 { return }
     u64 lrc = rt + 0x200
     u64 ttl = rt + 0x380
-    u64 n = sp_strcpy(lrc, full_path, 360)
-    if n >= 4 {
-        store8(lrc + n - 3, 108); store8(lrc + n - 2, 114); store8(lrc + n - 1, 99)
-    }
-    i64 lfd = open(lrc, 0, 0)
+    u64 n = sp_strlen(full_path)
     u64 lrc_ptr = 0
-    if lfd >= 0 { close(lfd); lrc_ptr = lrc }
+    if kr_sibling(lrc, full_path, ".lrc") != 0 { if rt_file_exists(lrc) != 0 { lrc_ptr = lrc } }
 
     u64 slash = 0
     u64 i = 0
@@ -644,9 +694,15 @@ fn sp_add_mp3(u64 rt, u64 full_path) {
         if load8(full_path + i) == 47 { slash = i + 1 }
         i = i + 1
     }
+    u64 stem = n
+    i = slash
+    while i < n {
+        if load8(full_path + i) == 46 { stem = i }
+        i = i + 1
+    }
     u64 tn = 0
     i = slash
-    while i + 4 < n && tn < 120 {
+    while i < stem && tn < 120 {
         u64 c = load8(full_path + i)
         if c == 95 { c = 32 }
         store8(ttl + tn, c)
@@ -658,7 +714,7 @@ fn sp_add_mp3(u64 rt, u64 full_path) {
 }
 
 fn sp_scan_dir(u64 rt, u64 dir) {
-    if dir == 0 { return }
+    if load8(dir) == 0 { return }
     u64 dp = opendir(dir)
     if dp == 0 { return }
     u64 pool = sp_alloc_zero(128 * 512)
@@ -700,15 +756,19 @@ fn sp_scan_dir(u64 rt, u64 dir) {
 
 fn sp_load_track(u64 rt) {
     u64 st = load64(rt + 0x00)
-    if kr_queue_count(st) == 0 { return }
+    u8[256] mp3
+    u8[256] lrc
+    pthread_mutex_lock(g_ui_lock)
+    if kr_queue_count(st) == 0 { pthread_mutex_unlock(g_ui_lock); return }
     u64 tid = kr_queue_slot_track(st, kr_queue_cur_slot(st))
-    u64 mp3 = kr_queue_path(st, tid)
-    u64 lrc = kr_queue_lrc_path(st, tid)
+    sp_strcpy(mp3, kr_queue_path(st, tid), 256)
+    sp_strcpy(lrc, kr_queue_lrc_path(st, tid), 256)
+    kr_lyrics_clear(st)
+    pthread_mutex_unlock(g_ui_lock)
 
     // Always reset previous track's decoder state & lyrics FIRST so an open error
     // never leaves stale lyrics or stale cur_fr >= nfr causing an infinite skip loop.
     mdk_close()
-    kr_lyrics_clear(st)
     store64(rt + 0x50, 0)
     store64(rt + 0x58, 0)
     g_use_mdk = 0
@@ -811,22 +871,16 @@ fn sp_load_track(u64 rt) {
     g_notif_dirty = 1
     sp_aaudio_ensure(rate)
 
-    kr_lyrics_clear(st)
-    if lrc != 0 && load8(lrc) != 0 {
-        i64 lfd = open(lrc, 0, 0)
-        if lfd >= 0 {
-            i64 lsz = lseek(lfd, 0, 2)
-            lseek(lfd, 0, 0)
-            if lsz > 0 && lsz < 512 * 1024 {
-                u64 lbuf = malloc(lsz + 1)
-                if lbuf != 0 {
-                    u64 lg = sp_read_all(lfd, lbuf, lsz)
-                    store8(lbuf + lg, 0)
-                    kr_lyrics_parse(st, lbuf, lg, dur)
-                    free(lbuf)
-                }
+    if load8(lrc) != 0 {
+        u64[1] lsz
+        u64 lbuf = rt_read_whole_file(lrc, lsz)
+        if lbuf != 0 {
+            if lsz[0] < 512 * 1024 {
+                pthread_mutex_lock(g_ui_lock)
+                kr_lyrics_parse(st, lbuf, lsz[0], dur)
+                pthread_mutex_unlock(g_ui_lock)
             }
-            close(lfd)
+            rt_munmap(lbuf, lsz[0] + 16)
         }
     }
 }
@@ -842,9 +896,10 @@ fn spicy_audio_thread(u64 arg) -> u64 {
         u64 st = load64(rt + 0x00)
 
         // Handle media notification & MediaSession (Bluetooth/headset/seekbar) controls even in background!
-        u64 ncmd = g_ams_cmd
+        u64[1] narg
+        u64 ncmd = ams_next_cmd(narg)
         if ncmd != 0 {
-            g_ams_cmd = 0
+            pthread_mutex_lock(g_ui_lock)
             if ncmd == 1 {
                 if kr_queue_count(st) > 0 { kr_queue_prev(st); g_reload_req = 1 }
             } else if ncmd == 2 {
@@ -853,7 +908,7 @@ fn spicy_audio_thread(u64 arg) -> u64 {
             } else if ncmd == 3 {
                 if kr_queue_count(st) > 0 { kr_queue_next(st); g_reload_req = 1 }
             } else if ncmd == 4 {
-                g_seek_ms = g_ams_seek_ms
+                g_seek_ms = load64(narg)
                 g_seek_req = 1
                 g_notif_dirty = 1
             } else if ncmd == 5 {
@@ -866,7 +921,7 @@ fn spicy_audio_thread(u64 arg) -> u64 {
                 g_paused_focus = 0
                 g_notif_dirty = 1
             } else if ncmd == 7 {
-                i64 fc = g_ams_focus_val
+                i64 fc = load64(narg)
                 if fc == -1 || fc == -2 {
                     if g_playing != 0 {
                         g_playing = 0
@@ -884,17 +939,31 @@ fn spicy_audio_thread(u64 arg) -> u64 {
                     }
                 }
             }
+            pthread_mutex_unlock(g_ui_lock)
         }
 
         // Auto-advance queue when track ends while app is in background (UI thread paused)
         if g_track_ended != 0 && g_paused_bg != 0 {
             g_track_ended = 0
+            pthread_mutex_lock(g_ui_lock)
             if kr_queue_count(st) > 1 {
                 kr_queue_next(st)
                 g_reload_req = 1
             }
+            pthread_mutex_unlock(g_ui_lock)
         }
 
+        if g_unload_req != 0 {
+            g_unload_req = 0
+            mdk_close()
+            g_use_mdk = 0
+            g_playing = 0
+            g_pos_ms = 0
+            g_dur_ms = 0
+            store64(rt + 0x50, 0)
+            store64(rt + 0x58, 0)
+            g_notif_dirty = 1
+        }
         if g_reload_req != 0 {
             g_reload_req = 0
             sp_load_track(rt)
@@ -920,10 +989,18 @@ fn spicy_audio_thread(u64 arg) -> u64 {
         }
         if g_notif_dirty != 0 {
             g_notif_dirty = 0
+            u8[256] ntitle
+            u8[256] npath
+            sp_strcpy(ntitle, "SpicyRift", 256)
+            store8(npath, 0)
+            pthread_mutex_lock(g_ui_lock)
             if kr_queue_count(st) > 0 {
                 u64 ntid = kr_queue_slot_track(st, kr_queue_cur_slot(st))
-                ams_sync_notification(g_activity, kr_queue_title(st, ntid), kr_queue_path(st, ntid), g_playing, g_pos_ms, g_dur_ms)
+                sp_strcpy(ntitle, kr_queue_title(st, ntid), 256)
+                sp_strcpy(npath, kr_queue_path(st, ntid), 256)
             }
+            pthread_mutex_unlock(g_ui_lock)
+            ams_sync_notification(g_vm, g_app_ctx, ntitle, npath, g_playing, g_pos_ms, g_dur_ms)
         }
 
         if g_playing == 0 || load64(rt + 0x50) == 0 {
@@ -1013,83 +1090,10 @@ fn spicy_audio_thread(u64 arg) -> u64 {
         g_aa_stream = 0
     }
     sp_at_close()
-    ams_stop_service(g_activity)
+    ams_stop_service(g_vm, g_app_ctx)
     mdk_close()
     free(pcm)
     return 0
-}
-
-// ---- Background Pure-KernRift Whisper tiny.en Forced Aligner Thread ----
-
-fn spicy_whisper_thread(u64 arg) -> u64 {
-    u64 rt = g_rt
-    if rt == 0 { return 0 }
-    u64 st = load64(rt + 0x00)
-    u64 qc = kr_queue_count(st)
-    if qc == 0 { return 0 }
-    u64 scratch = sp_alloc_zero(4096)
-    if scratch == 0 { return 0 }
-    u64 stem = scratch
-    u64 lrc  = scratch + 512
-    u64 txt  = scratch + 1024
-
-    u64 tid = 0
-    while tid < qc && g_running != 0 {
-        u64 mp3 = kr_queue_path(st, tid)
-        u64 slen = sp_strcpy(stem, mp3, 245)
-        u64 d = slen
-        while d > 0 {
-            d = d - 1
-            if load8(stem + d) == 46 { store8(stem + d, 0); slen = d; break }
-        }
-        sp_strcpy(lrc, stem, 250)
-        sp_strcat(lrc, slen, ".lrc", 255)
-        sp_strcpy(txt, stem, 250)
-        sp_strcat(txt, slen, ".txt", 255)
-
-        // If .lrc is missing AND .txt exists -> run pure-KernRift Whisper tiny.en forced aligner!
-        i64 lfd = open(lrc, 0, 0)
-        if lfd >= 0 {
-            close(lfd)
-        } else {
-            i64 tfd = open(txt, 0, 0)
-            if tfd >= 0 {
-                close(tfd)
-                g_whisper_active = 1
-                sp_log("Whisper tiny.en syncing .txt lyrics -> .lrc on ARM64...")
-                i64 wrc = kr_whisper_sync_track(mp3, txt, lrc)
-                g_whisper_active = 0
-                if wrc == 0 {
-                    sp_strcpy(st + 0x11A00 + tid * 256, lrc, 256)
-                    g_lrc_reload = tid + 1
-                    sp_log("Whisper tiny.en sync COMPLETE! Enhanced .lrc written!")
-                } else {
-                    sp_log("Whisper tiny.en model not found or sync failed (push models/whisper-tiny.en/ to app files/)")
-                }
-            }
-        }
-        tid = tid + 1
-    }
-    free(scratch)
-    return 0
-}
-
-fn sp_rescan_all(u64 rt) {
-    u64 st = load64(rt + 0x00)
-    u64 before = kr_queue_count(st)
-    sp_scan_dir(rt, g_ext_dir)
-    sp_scan_dir(rt, g_int_dir)
-    sp_scan_dir(rt, "/sdcard/Music")
-    sp_scan_dir(rt, "/sdcard/Download")
-    sp_scan_dir(rt, "/sdcard/Documents")
-    sp_scan_dir(rt, "/sdcard/Podcasts")
-    u64 after = kr_queue_count(st)
-    if before == 0 && after > 0 { g_reload_req = 1 }
-    if after > before {
-        sp_log("Rescan found new MP3 track(s)!")
-        u64[1] wtid
-        pthread_create(wtid, 0, fn_addr("spicy_whisper_thread"), 0)
-    }
 }
 
 // ---- Pure-KernRift In-App File Browser (for + ADD TRACK on Android) ----
@@ -1154,7 +1158,7 @@ fn sp_browser_open() {
     if dp != 0 {
         closedir(dp)
         sp_browser_load("/sdcard/Music")
-    } else if g_ext_dir != 0 {
+    } else if load8(g_ext_dir) != 0 {
         sp_browser_load(g_ext_dir)
     } else {
         sp_browser_load("/sdcard")
@@ -1173,7 +1177,7 @@ fn sp_browser_tap(u64 x, u64 y) {
     if y >= 80 && y <= 124 {
         u64 tw = (w - 40) / 4
         if x >= 20 && x < 20 + tw {
-            if g_ext_dir != 0 { sp_browser_load(g_ext_dir) }
+            if load8(g_ext_dir) != 0 { sp_browser_load(g_ext_dir) }
             return
         } else if x >= 20 + tw && x < 20 + tw * 2 {
             sp_browser_load("/sdcard/Music")
@@ -1212,11 +1216,9 @@ fn sp_browser_tap(u64 x, u64 y) {
                 u64 rt = g_rt
                 if rt != 0 {
                     u64 st = load64(rt + 0x00)
-                    u64 before = kr_queue_count(st)
                     sp_add_mp3(rt, path)
-                    u64 after = kr_queue_count(st)
                     // Jump to newly added (or existing) track
-                    u64 qc = after
+                    u64 qc = kr_queue_count(st)
                     u64 i = 0
                     while i < qc {
                         if sp_str_eq(kr_queue_path(st, i), path) != 0 {
@@ -1225,10 +1227,6 @@ fn sp_browser_tap(u64 x, u64 y) {
                             break
                         }
                         i = i + 1
-                    }
-                    if after > before {
-                        u64[1] wtid
-                        pthread_create(wtid, 0, fn_addr("spicy_whisper_thread"), 0)
                     }
                 }
                 g_br_open = 0
@@ -1316,12 +1314,11 @@ fn spicy_apk_thread(u64 arg) -> u64 {
     sp_scan_dir(rt, g_int_dir)
     sp_scan_dir(rt, "/sdcard/Music")
     sp_scan_dir(rt, "/sdcard/Download")
+    store64(g_sync, st)
     g_rt = rt
     if kr_queue_count(st) > 0 {
         sp_log("Loaded MP3 track(s) into SpicyRift queue!")
         g_reload_req = 1
-        u64[1] wtid
-        pthread_create(wtid, 0, fn_addr("spicy_whisper_thread"), 0)
     } else {
         sp_log("No MP3 tracks found yet; push tracks to externalDataPath or /sdcard/Music")
     }
@@ -1348,9 +1345,11 @@ fn spicy_apk_thread(u64 arg) -> u64 {
     u64 frame_count = 0
 
     while g_running != 0 {
+        pthread_mutex_lock(g_ui_lock)
         u64 win = g_window
         if win == 0 || g_paused_bg != 0 {
             sp_sync_input_queue()
+            pthread_mutex_unlock(g_ui_lock)
             usleep(16000)
             last_t = sp_now_ms(ts)
             continue
@@ -1394,28 +1393,26 @@ fn spicy_apk_thread(u64 arg) -> u64 {
         store64(ui + 0x88, 0)
         store64(ui + 0x90, ended)
 
-        if g_lrc_reload != 0 {
-            u64 rtid = g_lrc_reload - 1
-            g_lrc_reload = 0
-            if kr_queue_count(st) > 0 && kr_queue_slot_track(st, kr_queue_cur_slot(st)) == rtid {
-                u64 nlrc = kr_queue_lrc_path(st, rtid)
-                if nlrc != 0 && load8(nlrc) != 0 {
-                    u64[1] lsz_box
-                    u64 lbuf = rt_read_whole_file(nlrc, lsz_box)
-                    if lbuf != 0 {
-                        kr_lyrics_clear(st)
-                        kr_lyrics_parse(st, lbuf, load64(lsz_box), g_dur_ms)
-                        rt_munmap(lbuf, load64(lsz_box) + 16)
-                        sp_log("Live UI reloaded freshly Whisper-synced .lrc lyrics!")
-                    }
-                }
+        if sync_take(g_sync) != 0 {
+            u64[1] lsz_box
+            u64 lbuf = rt_read_whole_file(kr_queue_lrc_path(st, kr_queue_slot_track(st, kr_queue_cur_slot(st))), lsz_box)
+            if lbuf != 0 {
+                kr_lyrics_parse(st, lbuf, load64(lsz_box), g_dur_ms)
+                rt_munmap(lbuf, load64(lsz_box) + 16)
+                sp_log("Live UI reloaded freshly Whisper-synced .lrc lyrics!")
             }
+        }
+        if sync_due(g_sync) != 0 {
+            u64[1] wtid
+            if pthread_create(wtid, 0, fn_addr("kr_sync_thread"), g_sync) == 0 { pthread_detach(load64(wtid)) }
+            else { atomic_store(g_sync + 0x10, 0) }
         }
 
         kr_app_step(ui)
         u64 flags = load64(ui + 0xC0)
-        if (flags & 1) != 0 { g_running = 0; break }
+        if (flags & 1) != 0 { g_running = 0; pthread_mutex_unlock(g_ui_lock); break }
         if (flags & 4) != 0 { g_playing = 1 - g_playing; g_notif_dirty = 1 }
+        if (flags & 8) != 0 && kr_queue_count(st) == 0 { g_unload_req = 1 }
         if (flags & 16) != 0 { g_reload_req = 1 }
         if (flags & 32) != 0 { g_seek_ms = load64(ui + 0xE0); g_seek_req = 1 }
         if (flags & 64) != 0 { g_volume = load64(ui + 0xE8) }
@@ -1480,7 +1477,7 @@ fn spicy_apk_thread(u64 arg) -> u64 {
                     }
                     store64(ui + 0x18, bbits + g_pad_top * bstride * 4)
                     kr_app_render(ui)
-                    if g_whisper_active != 0 && g_br_open == 0 {
+                    if atomic_load(g_sync + 0x20) != 0 && g_br_open == 0 {
                         ui_rect_a(ui, 16, 14, 210, 32, (220 << 24) | 0x4A2E08)
                         ui_text(ui, load64(ui + 0x30), 28, 22, (220 << 32) | (255 << 24) | 0xF5BE2D, "WHISPER SYNCING...")
                     }
@@ -1502,7 +1499,7 @@ fn spicy_apk_thread(u64 arg) -> u64 {
                     }
                     store64(ui + 0x18, sw_fb)
                     kr_app_render(ui)
-                    if g_whisper_active != 0 && g_br_open == 0 {
+                    if atomic_load(g_sync + 0x20) != 0 && g_br_open == 0 {
                         ui_rect_a(ui, 16, 14, 210, 32, (220 << 24) | 0x4A2E08)
                         ui_text(ui, load64(ui + 0x30), 28, 22, (220 << 32) | (255 << 24) | 0xF5BE2D, "WHISPER SYNCING...")
                     }
@@ -1533,13 +1530,16 @@ fn spicy_apk_thread(u64 arg) -> u64 {
             if frame_count == 0 { sp_log("First SpicyRift UI frame rendered to ANativeWindow!") }
             frame_count = frame_count + 1
         }
+        pthread_mutex_unlock(g_ui_lock)
         usleep(12000)
     }
 
+    pthread_mutex_lock(g_ui_lock)
     if g_attached_iq != 0 {
         AInputQueue_detachLooper(g_attached_iq)
         g_attached_iq = 0
     }
+    pthread_mutex_unlock(g_ui_lock)
     return 0
 }
 
@@ -1548,39 +1548,69 @@ fn spicy_apk_thread(u64 arg) -> u64 {
 fn on_resume(u64 activity)  { g_paused_bg = 0; g_rescan_req = 1 }
 fn on_pause(u64 activity)   { g_paused_bg = 1 }
 
+// A new activity's window or queue can come before the old one's goes, so each takes back only its own.
 fn on_win_created(u64 activity, u64 window) {
+    pthread_mutex_lock(g_ui_lock)
     g_window = window
+    pthread_mutex_unlock(g_ui_lock)
 }
 
-fn on_win_resized(u64 activity, u64 window) {
-    g_window = window
-}
+fn on_win_resized(u64 activity, u64 window) { }
 
 fn on_win_destroyed(u64 activity, u64 window) {
-    g_window = 0
+    pthread_mutex_lock(g_ui_lock)
+    if g_window == window { g_window = 0 }
     g_win_cfg = 0
+    pthread_mutex_unlock(g_ui_lock)
 }
 
 fn on_iq_created(u64 activity, u64 queue) {
+    pthread_mutex_lock(g_ui_lock)
     g_pending_iq = queue
+    pthread_mutex_unlock(g_ui_lock)
 }
 
 fn on_iq_destroyed(u64 activity, u64 queue) {
-    g_pending_iq = 0
+    pthread_mutex_lock(g_ui_lock)
+    if g_attached_iq == queue { AInputQueue_detachLooper(queue); g_attached_iq = 0 }
+    if g_pending_iq == queue { g_pending_iq = 0 }
+    pthread_mutex_unlock(g_ui_lock)
 }
 
 fn on_destroy(u64 activity) {
-    g_window  = 0
-    g_win_cfg = 0
-    g_pending_iq = 0
+    pthread_mutex_lock(g_ui_lock)
+    if g_activity == activity { g_activity = 0 }
+    pthread_mutex_unlock(g_ui_lock)
+}
+
+// The Java VM and the application context. On the UI thread, in onCreate.
+fn sp_keep_context(u64 activity) {
+    u64 env   = load64(activity + 16)
+    u64 clazz = load64(activity + 24)
+    if g_app_ctx != 0 || env == 0 || clazz == 0 { return }
+    u64 t = load64(env)
+    u64 fn_exc_clear  = load64(t + 17 * 8)
+    u64 fn_new_gref   = load64(t + 21 * 8)
+    u64 fn_get_cls    = load64(t + 31 * 8)
+    u64 fn_get_mid    = load64(t + 33 * 8)
+    u64 fn_call_obj_a = load64(t + 36 * 8)
+    u64 m = call_ptr(fn_get_mid, env, call_ptr(fn_get_cls, env, clazz), "getApplicationContext", "()Landroid/content/Context;")
+    if m != 0 {
+        u64 ctx = call_ptr(fn_call_obj_a, env, clazz, m, 0)
+        if ctx != 0 { g_vm = load64(activity + 8); g_app_ctx = call_ptr(fn_new_gref, env, ctx) }
+    }
+    call_ptr(fn_exc_clear, env)
 }
 
 @export
 fn ANativeActivity_onCreate(u64 activity, u64 saved_state, u64 saved_state_size) {
     sp_log("SpicyRift ANativeActivity_onCreate!")
+    pthread_mutex_lock(g_ui_lock)
     g_activity = activity
-    g_int_dir = load64(activity + 32)
-    g_ext_dir = load64(activity + 40)
+    if load64(activity + 32) != 0 { sp_strcpy(g_int_dir, load64(activity + 32), 512) }
+    if load64(activity + 40) != 0 { sp_strcpy(g_ext_dir, load64(activity + 40), 512) }
+    pthread_mutex_unlock(g_ui_lock)
+    sp_keep_context(activity)
     g_running = 1
     g_paused_bg = 0
     ams_register_natives(activity)

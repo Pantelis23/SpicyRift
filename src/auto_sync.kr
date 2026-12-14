@@ -1,0 +1,72 @@
+// src/auto_sync.kr -- makes the missing .lrc of every track that has a .txt, in a thread of its own (Whisper tiny.en)
+//
+// The queue belongs to the UI thread and may change meanwhile, so the thread works with copies of the paths, and it
+// hands over what it has made. The shell provides rt_mmap, rt_munmap, rt_file_exists, rt_nap(ms), and
+// rt_sync_note(path, ok), which may tell somebody.
+//   sy + 0x00: the player state       sy + 0x08: the finished pair (mp3 path, +256 lrc path), 0 once it has been taken
+//   sy + 0x10: 1 while the thread runs   sy + 0x18: kr_queue_gen when work was last looked for
+//   sy + 0x20: 1 while a track is being worked on
+
+// 1 = there is no .lrc beside this track, but a .txt to make one from.
+fn sync_wanted(u64 mp3, u64 lrc256, u64 txt256) -> u64 {
+    if kr_sibling(lrc256, mp3, ".lrc") == 0 || kr_sibling(txt256, mp3, ".txt") == 0 { return 0 }
+    if rt_file_exists(lrc256) != 0 { return 0 }
+    return rt_file_exists(txt256)
+}
+
+// 1 = start kr_sync_thread(sy) now: tracks were added, one of them wants it, and it is not running.
+fn sync_due(u64 sy) -> u64 {
+    u64 st = load64(sy)
+    if atomic_load(sy + 0x10) != 0 || load64(sy + 0x18) == kr_queue_gen(st) { return 0 }
+    store64(sy + 0x18, kr_queue_gen(st))
+    u8[256] lrc
+    u8[256] txt
+    u64 tid = 0
+    while tid < kr_queue_count(st) {
+        if sync_wanted(kr_queue_path(st, tid), lrc, txt) != 0 { atomic_store(sy + 0x10, 1); return 1 }
+        tid = tid + 1
+    }
+    return 0
+}
+
+// Gives a track the .lrc that was made for it. 1 = that is the current one, so its lyrics are to be loaded.
+fn sync_take(u64 sy) -> u64 {
+    u64 done = atomic_load(sy + 0x08)
+    if done == 0 { return 0 }
+    u64 st = load64(sy)
+    u64 cur = 0
+    u64 found = kr_queue_find(st, done)
+    if found != 0 {
+        kr_queue_set_lrc(st, found - 1, done + 256)
+        if kr_queue_slot_track(st, kr_queue_cur_slot(st)) == found - 1 { cur = 1 }
+    }
+    atomic_store(sy + 0x08, 0)
+    return cur
+}
+
+@export
+fn kr_sync_thread(u64 sy) {
+    u64 st = load64(sy)
+    u64 mp3 = rt_mmap(4096)
+    if mp3 != 0 {
+        u64 lrc = mp3 + 256
+        u64 txt = mp3 + 512
+        u64 tid = 0
+        while kr_queue_copy_path(st, tid, mp3) != 0 {
+            if sync_wanted(mp3, lrc, txt) != 0 {
+                atomic_store(sy + 0x20, 1)
+                u64 ok = 0
+                if kr_whisper_sync_track(mp3, txt, lrc) == 0 { ok = 1 }
+                atomic_store(sy + 0x20, 0)
+                rt_sync_note(mp3, ok)
+                if ok != 0 {
+                    atomic_store(sy + 0x08, mp3)
+                    while atomic_load(sy + 0x08) != 0 { rt_nap(20) }
+                }
+            }
+            tid = tid + 1
+        }
+        rt_munmap(mp3, 4096)
+    }
+    atomic_store(sy + 0x10, 0)
+}
