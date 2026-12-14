@@ -211,8 +211,9 @@ fn rt_read_whole_file(u64 path, u64 out_sz) -> u64 {
     rt_munmap(sbuf, 256)
     u64 buf = rt_mmap(sz + 16)
     if buf == 0 { syscall_raw(3, fd, 0, 0, 0, 0, 0); return 0 }
-    rt_read_file_all(fd, buf, sz)
+    u64 got = rt_read_file_all(fd, buf, sz)
     syscall_raw(3, fd, 0, 0, 0, 0, 0)
+    if got != sz { rt_munmap(buf, sz + 16); return 0 }    // half a file must not be saved as the whole one
     store64(out_sz, sz)
     return buf
 }
@@ -237,11 +238,38 @@ fn rt_map_readonly_file(u64 path, u64 out_sz) -> u64 {
     return base
 }
 
-fn rt_write_whole_file(u64 path, u64 buf, u64 len) -> i64 { return save_file(path, buf, len) }
+// What save_over.kr wants
+fn lx_open(u64 path, u64 flags, u64 mode) -> i64 { return sx_open(path, flags, mode) }
+fn lx_read(i64 fd, u64 b, u64 n) -> i64 { return sx_read(fd, b, n) }
+fn lx_write(i64 fd, u64 b, u64 n) -> i64 { return sx_write(fd, b, n) }
+fn lx_lseek(i64 fd, i64 off, u64 whence) -> i64 { return sx_lseek(fd, off, whence) }
+fn lx_close(i64 fd) -> i64 { return sx_close(fd) }
+fn lx_fsync(i64 fd) -> i64 { return sx_fsync(fd) }
+fn lx_ftruncate(i64 fd, u64 n) -> i64 { return sx_ftruncate(fd, n) }
+fn lx_fchmod(i64 fd, u64 mode) -> i64 { return sx_fchmod(fd, mode) }
+fn lx_owned(i64 fd, u64 uid, u64 gid) -> u64 { return sx_owned(fd, uid, gid) }
+fn lx_alike(u64 real, u64 tmp) -> u64 { return sx_alike(real, tmp) }
+fn lx_rename(u64 tmp, u64 real) -> i64 { return sx_rename(tmp, real) }
+fn lx_put_new(u64 tmp, u64 path) -> i64 { return sx_put_new(tmp, path) }
+fn lx_unlink(u64 path) -> i64 { return sx_unlink(path) }
+fn lx_access(u64 path, u64 how) -> i64 { return sx_access(path, how) }
+fn lx_real(u64 path, u64 out1024, u64 out4) -> u64 { return sx_real(path, out1024, out4) }
+fn lx_id() -> u64 { return sx_id() }
 
 fn rt_file_exists(u64 path) -> u64 {
     if lx_access(path, 4) == 0 { return 1 }
     return 0
+}
+
+// Two stacks in turn: the thread before this one may still be on its last few instructions.
+static u64 g_sync_stks = 0
+static u64 g_sync_turn = 0
+fn rt_start_sync(u64 rt) {
+    if g_sync_stks == 0 { g_sync_stks = rt_mmap(131072) }
+    g_sync_turn = 1 - g_sync_turn
+    i64 tid = 0 - 1
+    if g_sync_stks != 0 { tid = kr_spawn_thread(fn_addr("kr_sync_thread"), rt + 0x1000, g_sync_stks + 65536 + g_sync_turn * 65536) }
+    if tid < 0 { atomic_store(rt + 0x1010, 0) }           // it does not run, so it may be started again
 }
 
 fn rt_sync_note(u64 _mp3, u64 _ok) { }
@@ -950,12 +978,12 @@ fn main() {
         if mcmd != 0 { store64(rt + 0x10, 0) }
 
         // Not while lines are being timed by hand
-        if load64(ui + 0xA8) == 0 {
+        if ui_timing(ui) == 0 {
             if sync_take(rt + 0x1000) != 0 {
                 rt_use_lyrics_file(rt, kr_queue_lrc_path(st, kr_queue_slot_track(st, kr_queue_cur_slot(st))))
             }
         }
-        if sync_due(rt + 0x1000) != 0 { kr_spawn_thread(fn_addr("kr_sync_thread"), rt + 0x1000, rt_mmap(65536) + 65536) }
+        if sync_due(rt + 0x1000) != 0 { rt_start_sync(rt) }
 
         store64(ui + 0x48, pos_ms)
         store64(ui + 0x50, dur_ms)
@@ -1002,7 +1030,7 @@ fn main() {
         if (flags & 16) != 0 { rt_load_current_track(rt) }
         if (flags & 32) != 0 { rt_seek_to_ms(rt, load64(ui + 0xE0)) }
         if (flags & 64) != 0 { store64(rt + 0xB0, load64(ui + 0xE8)) }
-        if (flags & 128) != 0 { if rt_save_current_lrc(rt) == 0 { store64(ui + 0x9A8, t_now + 5000) } }
+        if (flags & 128) != 0 { ui_saved(ui, rt_save_current_lrc(rt)) }
         if (flags & 256) != 0 { kr_x11_toggle_fullscreen(xw) }
         if (flags & 512) != 0 { rt_add_mp3_dialog(rt, envp) }
         if (flags & 1024) != 0 { rt_save_cfg(rt) }
@@ -1016,6 +1044,8 @@ fn main() {
         rt_sleep_ms(ts, 16)
     }
 
+    // The window went away by itself while lines were timed
+    if load64(ui + 0xA8) != 0 { rt_save_current_lrc(rt) }
     kr_x11_close(xw)
     syscall_raw(231, 0, 0, 0, 0, 0, 0)
 }

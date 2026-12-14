@@ -1432,7 +1432,7 @@ fn kr_whisper_sync_track(u64 mp3_path, u64 txt_path, u64 out_lrc_path) -> i64 {
             store8(obuf + op, 10); op = op + 1
             li = li + 1
         }
-        if rt_write_whole_file(out_lrc_path, obuf, op) != 0 { rc = 1 }
+        if save_file(out_lrc_path, obuf, op, 3) != 0 { rc = 1 }
     }
     ws_munmap(obuf, osz)
 

@@ -11,6 +11,8 @@ import "whisper_sync.kr"
 import "media_extras.kr"
 import "lyrics_files.kr"
 import "auto_sync.kr"
+import "win_files.kr"
+import "save_over.kr"
 
 fn kr_x11_open(u64 xw, u64 d, u64 xa, u64 w, u64 h) -> i64 { return win_x11_open(xw, d, xa, w, h) }
 fn kr_x11_poll_event(u64 xw, u64 ev) -> u64 { return win_x11_poll_event(xw, ev) }
@@ -39,7 +41,10 @@ fn kr_spawn_thread(u64 fn_ptr, u64 arg) -> u64 {
     store64(pair + 0, fn_ptr)
     store64(pair + 8, arg)
     // CreateThread(NULL, 0, g_thread_thunk, pair, 0, NULL)
-    return w64_c6(p_CreateThread, 0, 0, g_thread_thunk, pair, 0, 0)
+    u64 h = w64_c6(p_CreateThread, 0, 0, g_thread_thunk, pair, 0, 0)
+    if h == 0 { rt_munmap(pair, 64); return 0 }
+    CloseHandle(h)                                        // the thread runs on without it
+    return 1
 }
 
 // ---------------------------------------------------------------------------
@@ -102,6 +107,7 @@ fn rt_read_whole_file(u64 path, u64 out_sz) -> u64 {
         done = done + got
     }
     CloseHandle(h)
+    if done != sz { rt_munmap(buf, sz + 16); return 0 }   // half a file must not be saved as the whole one
     store64(out_sz, done)
     return buf
 }
@@ -110,7 +116,23 @@ fn rt_map_readonly_file(u64 path, u64 out_sz) -> u64 {
     return rt_read_whole_file(path, out_sz)
 }
 
-fn rt_write_whole_file(u64 path, u64 buf, u64 len) -> i64 { return win_save_file(path, buf, len) }
+// What save_over.kr wants
+fn lx_open(u64 path, u64 flags, u64 mode) -> i64 { return wf_open(path, flags, mode) }
+fn lx_read(i64 fd, u64 b, u64 n) -> i64 { return wf_read(fd, b, n) }
+fn lx_write(i64 fd, u64 b, u64 n) -> i64 { return wf_write(fd, b, n) }
+fn lx_lseek(i64 fd, i64 off, u64 whence) -> i64 { return wf_lseek(fd, off, whence) }
+fn lx_close(i64 fd) -> i64 { return wf_close(fd) }
+fn lx_fsync(i64 fd) -> i64 { return wf_fsync(fd) }
+fn lx_ftruncate(i64 fd, u64 n) -> i64 { return wf_ftruncate(fd, n) }
+fn lx_fchmod(i64 fd, u64 mode) -> i64 { return wf_fchmod(fd, mode) }
+fn lx_owned(i64 fd, u64 uid, u64 gid) -> u64 { return wf_owned(fd, uid, gid) }
+fn lx_alike(u64 real, u64 tmp) -> u64 { return wf_alike(real, tmp) }
+fn lx_rename(u64 tmp, u64 real) -> i64 { return wf_rename(tmp, real) }
+fn lx_put_new(u64 tmp, u64 path) -> i64 { return wf_put_new(tmp, path) }
+fn lx_unlink(u64 path) -> i64 { return wf_unlink(path) }
+fn lx_access(u64 path, u64 how) -> i64 { return wf_access(path, how) }
+fn lx_real(u64 path, u64 out1024, u64 out4) -> u64 { return wf_real(path, out1024, out4) }
+fn lx_id() -> u64 { return wf_id() }
 
 fn rt_sync_note(u64 _mp3, u64 _ok) { }
 
@@ -392,14 +414,15 @@ fn rt_scan_path(u64 rt, u64 path) {
         return
     }
 
-    // Directory: build "<path>\*.mp3"
-    u64 pat = rt + 0x500
-    u64 pn = rt_strcpy(pat, path, 240)
+    // Directory: build "<path>\*.mp3". The queue takes no path over 255 bytes, so a longer folder has nothing for it.
+    if rt_strlen(path) > 250 { return }
+    u8[512] pat
+    u64 pn = rt_strcpy(pat, path, 256)
     if pn > 0 {
         u64 last = load8(pat + pn - 1)
-        if last != 47 && last != 92 { pn = rt_strcat(pat, pn, "\\", 250) }
+        if last != 47 && last != 92 { pn = rt_strcat(pat, pn, "\\", 512) }
     }
-    rt_strcat(pat, pn, "*.mp3", 255)
+    rt_strcat(pat, pn, "*.mp3", 512)
 
     u64 fdata = rt_mmap(1024)
     u64 names = rt_mmap(64 * 256)
@@ -440,15 +463,15 @@ fn rt_scan_path(u64 rt, u64 path) {
     }
 
     // Add to queue
-    u64 full = rt + 0x800
+    u8[512] full
     i = 0
     while i < count {
-        u64 fn_pos = rt_strcpy(full, path, 240)
+        u64 fn_pos = rt_strcpy(full, path, 256)
         if fn_pos > 0 {
             u64 lc = load8(full + fn_pos - 1)
-            if lc != 47 && lc != 92 { fn_pos = rt_strcat(full, fn_pos, "\\", 250) }
+            if lc != 47 && lc != 92 { fn_pos = rt_strcat(full, fn_pos, "\\", 512) }
         }
-        rt_strcat(full, fn_pos, names + i * 256, 255)
+        rt_strcat(full, fn_pos, names + i * 256, 512)
         rt_add_mp3_file(rt, full)
         i = i + 1
     }
@@ -731,12 +754,14 @@ fn main() {
         kr_unlock(rt + 0x28)
 
         // Not while lines are being timed by hand
-        if load64(ui + 0xA8) == 0 {
+        if ui_timing(ui) == 0 {
             if sync_take(rt + 0x1000) != 0 {
                 rt_use_lyrics_file(rt, kr_queue_lrc_path(st, kr_queue_slot_track(st, kr_queue_cur_slot(st))))
             }
         }
-        if sync_due(rt + 0x1000) != 0 { kr_spawn_thread(fn_addr("kr_sync_thread"), rt + 0x1000) }
+        if sync_due(rt + 0x1000) != 0 {
+            if kr_spawn_thread(fn_addr("kr_sync_thread"), rt + 0x1000) == 0 { atomic_store(rt + 0x1010, 0) }
+        }
 
         store64(ui + 0x48, pos_ms)
         store64(ui + 0x50, dur_ms)
@@ -783,7 +808,7 @@ fn main() {
         if (flags & 16) != 0 { rt_load_current_track(rt) }
         if (flags & 32) != 0 { rt_seek_to_ms(rt, load64(ui + 0xE0)) }
         if (flags & 64) != 0 { store64(rt + 0xB0, load64(ui + 0xE8)) }
-        if (flags & 128) != 0 { if rt_save_current_lrc(rt) == 0 { store64(ui + 0x9A8, t_now + 5000) } }
+        if (flags & 128) != 0 { ui_saved(ui, rt_save_current_lrc(rt)) }
         if (flags & 256) != 0 { win_toggle_fullscreen(xw) }
         if (flags & 512) != 0 {
             u64 prev_qc = kr_queue_count(st)
@@ -809,6 +834,8 @@ fn main() {
         rt_sleep_ms(16)
     }
 
+    // The window went away by itself while lines were timed
+    if load64(ui + 0xA8) != 0 { rt_save_current_lrc(rt) }
     kr_x11_close(xw)
     ExitProcess(0)
 }

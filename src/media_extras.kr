@@ -310,7 +310,7 @@ fn kr_cfg_save(u64 cfg_path, u64 vol, u64 shuf, u64 rep, u64 folder) {
         p = rt_strcat(buf, p, folder, 1000)
     }
     store8(buf + p, 10); p = p + 1
-    rt_write_whole_file(cfg_path, buf, p)
+    save_file(cfg_path, buf, p, 0)                        // every step of the volume: not worth waiting for the disk
 }
 
 // Load spicyrift.cfg (or create it with defaults if missing).

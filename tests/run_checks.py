@@ -91,6 +91,12 @@ def queue(p):
     check("queue: and the old order comes back", [l.split()[1] for l in r2[2:-1]], sorted(names))
     long = "/" + "x" * 254
     check("queue: a path that does not fit", p.go("addraw=" + long, "addraw=" + long + "x"), ["add 1", "add 0"])
+    check("queue: the length and the title go with their track", p.go(*scan, "dur=0=1000", "dur=1=2000", "dur=2=3000", "rm=0", "list", "gen"),
+          ["rm 1", ">0 b.mp3  2000 b", "1 c.mp3 c.lrc 3000 c", "2 tracks", "gen 0"])
+    deep = "d" * 120 + "/" + "e" * (249 - 120 - 1 - len(p.dir) - 2)        # a folder of 249 bytes takes a name of 5
+    p.put(deep + "/a.mp3"); p.put(deep + "/ab.mp3")
+    r = p.go("scan=" + p.path(deep), "list")
+    check("queue: a folder that is nearly too long", (len(p.path(deep + "/a.mp3")), r), (254, [">0 a.mp3 ", "1 ab.mp3 ", "2 tracks"]))
     for a, b in (("a.mp3", "1 a.lrc"), ("/m/x.y.flac", "1 /m/x.y.lrc"), ("/m.n/track", "1 /m.n/track.lrc"), ("/" + "x" * 250 + ".a", "1 /" + "x" * 250 + ".lrc"),
                  ("/" + "x" * 252 + ".a", "0 ")):
         check(f"queue: the .lrc of {a[-12:]}", p.go("sib=" + a), ["sib " + b])
@@ -144,7 +150,7 @@ def lyrics(p):
     out = p.get("s.lrc")
     check("lyrics: a .txt gets a time on every line", (re.sub(r"^\[\d\d:\d\d\.\d\d\]first$", "[T]first", out, flags=re.M), p.get("s.txt")),
           ("[Verse 1]\n[T]first\n\n(softly)\n[00:01.50]second\n", "[Verse 1]\nfirst\n\n(softly)\nsecond\n"))
-    check("lyrics: and the .lrc is the track's from now on", r[2], ">0 s.mp3 s.lrc")
+    check("lyrics: and the .lrc is the track's from now on", r[2], ">0 s.mp3 s.lrc 2011 s")
     os.remove(p.path("s.lrc"))
     p.go(*load, "save")
     check("lyrics: no .lrc when none of the .txt was timed", p.get("s.lrc"), None)
@@ -157,6 +163,15 @@ def lyrics(p):
     p.put("s.mp3", b"ID3\x03\0\0" + bytes([n >> 21 & 127, n >> 14 & 127, n >> 7 & 127, n & 127]) + tag + mp3())
     p.go(*load, "time=0=1000", "time=1=1500", "save")
     check("lyrics: those inside the mp3", p.get("s.lrc"), "[00:01.00]inside one\n[00:01.50]inside two")
+
+    os.remove(p.path("s.lrc"))
+    r = p.go(*load, "time=0=1000", "time=1=1500", "save", "time=1=1700", "save")
+    check("lyrics: those inside the mp3, saved twice", (r[1:], p.get("s.lrc")), (["save 1", "save 1"], "[00:01.00]inside one\n[00:01.70]inside two"))
+    p.put("s.lrc", "[ti:Mine]\n[by:me]\n")
+    r = p.go(*load, "time=0=1000", "save", "lyrics")
+    check("lyrics: those inside the mp3 do not replace a .lrc", (r[1:], p.get("s.lrc")), (["save 0", "1000 inside one 0", r[3], "2 lines, 1 timed"], "[ti:Mine]\n[by:me]\n"))
+    p.put("s.mp3", mp3()); p.put("s.lrc", "[00:01.00]a\n" * 9)
+    check("lyrics: a file that cannot be read whole is not read", p.go(f"scan={m}", f"deny=0={9 * 12}", "load", "lyrics"), ["playing 1 frames 1", "0 lines, 0 timed"])
 
     if os.getuid() != 0:
         p.put("s.mp3", mp3()); p.put("s.lrc", LRC)
@@ -185,13 +200,68 @@ def sync_mode(p):
     check("sync: the last line ends it", (r[-2:], p.get("s.lrc")), (["flags 128 sync 0 line 2 slot 0", "save 1"], "[00:00.10]a\n[00:01.90]b\n"))
     r = p.go(*load, L, "step", "pos=1000", ENTER, "step", "ended", "step", "save", "ended", "step")
     check("sync: the song ends first", (r[3:], p.get("s.lrc")), (["flags 128 sync 0 line 1 slot 0", "save 1", "flags 16 sync 0 line 1 slot 1"], "[00:01.00]a\n[00:01.90]b\n"))
-    r = p.go(*load, L, "step", "pos=1000", ENTER, "step", N, "step", "load", "save")
-    check("sync: another track", (r[3:], p.get("s.lrc"), p.get("t.lrc")), (["flags 16 sync 0 line 1 slot 1", "playing 1 frames 1", "save 1"], "[00:01.00]a\n[00:01.90]b\n", "[00:01.00]t\n"))
+    def again(*names):
+        p.reset()
+        for n in names: p.put(n + ".mp3", mp3()); p.put(n + ".lrc", f"[00:01.00]{n}1\n[00:02.00]{n}2\n")
+    timed = [f"scan={p.dir}", "load", L, "shell", "pos=1500", ENTER, "shell"]
+    ONE, TWO = "flags 128 sync 0 line 1 slot 0", "[00:01.50]s1\n[00:02.00]s2\n"
+    # every way to leave a track: the times are in its file before that, and in no other one
+    for how, steps, then in (("N", [N], "flags 16 sync 0 line 1 slot 1"), ("P", ["key=112"], "flags 16 sync 0 line 1 slot 2"),
+                             ("the next button", ["click=635=688"], "flags 16 sync 0 line 1 slot 1"), ("the previous button", ["click=485=688"], "flags 16 sync 0 line 1 slot 2"),
+                             ("next from outside", ["mpris=5"], "flags 16 sync 0 line 1 slot 1"), ("previous from outside", ["mpris=6"], "flags 16 sync 0 line 1 slot 2"),
+                             ("a row of the queue", ["queue=1", f"click=900={78 + 88 + 9}"], "flags 16 sync 0 line 1 slot 2"),
+                             ("its own row", ["queue=1", "click=900=87"], "flags 16 sync 0 line 1 slot 0"),
+                             ("its removal", ["queue=1", "click=1090=87"], "flags 16 sync 0 line 1 slot 0"),
+                             ("Escape", ["key=65307"], "flags 1 sync 0 line 1 slot 0"), ("the window is closed", ["close"], "flags 1 sync 0 line 1 slot 0")):
+        again("s", "t", "u")
+        r = p.go(*timed, *steps, "shell", "timing", "shell", "timing", "shell")
+        check(f"sync: left by {how}", (r[3:], p.get("s.lrc"), p.get("t.lrc"), p.get("u.lrc")),
+              (["shown 0 " + ONE, "timing 1", "shown 0 " + then, "timing 0", "shown 0 " + re.sub(r"flags \d+", "flags 0", then)], TWO, "[00:01.00]t1\n[00:02.00]t2\n", "[00:01.00]u1\n[00:02.00]u2\n"))
+        if os.getuid() != 0:                                               # and when that fails: not the first time, but the second
+            again("s", "t", "u")
+            os.chmod(p.path("s.lrc"), 0o400)
+            r = p.go(*timed, *steps, "shell", "shell", "timing", *steps, "shell", "timing")
+            check(f"sync: left by {how}, and no file can be written", r[3:], ["shown 1 " + ONE, "shown 1 " + ONE.replace("128", "0"), "timing 1", r[6], "timing 0" if "flags 1 " not in then else "timing 1"])
+            check(f"sync: the second {how} leaves it", r[6].split(" ", 2)[2], then)
+    again("s", "t", "u")
+    r = p.go(*timed, N, "then=108", "shell", "shell", "shell")             # L right after N: it waits, and is for the next track
+    check("sync: a key that comes before the save is done waits", (r[3:], p.get("s.lrc")), (["shown 0 " + ONE, "shown 0 flags 56 sync 1 line 0 slot 1", "shown 0 flags 0 sync 1 line 0 slot 1"], TWO))
+    again("s", "t", "u")
+    r = p.go(*timed, "mpris=6", "ended", "shell", "shell", "shell")        # the song ends in the same step: only one of them counts
+    check("sync: left from outside as the song ends", r[3:], ["shown 0 " + ONE, "shown 0 flags 16 sync 0 line 1 slot 2", "shown 0 flags 0 sync 0 line 1 slot 2"])
+    again("s", "t")
+    r = p.go(*timed, "queue=1", "click=1090=131", "shell", "list")
+    check("sync: another track is removed meanwhile", (r[3:5], p.get("s.lrc")), (["shown 0 flags 0 sync 1 line 1 slot 0", ">0 s.mp3 s.lrc 2011 s"], "[00:01.00]s1\n[00:02.00]s2\n"))
+    again("s")
+    r = p.go(*timed, "queue=1", "click=1090=87", "shell", "shell", "list")
+    check("sync: the only track is removed", (r[4:], p.get("s.lrc")), (["shown 0 flags 8 sync 0 line 1 slot 0", "0 tracks"], TWO))
+    again("s", "t")
+    if os.getuid() != 0:
+        os.chmod(p.path("s.lrc"), 0o400)
+        r = p.go(*timed, "ended", "shell", "now=9000", "ended", "shell", N, "shell", "ended", "shell")
+        check("sync: the song ends, and no file can be written", r[3:], ["shown 1 " + ONE, "shown 1 flags 0 sync 0 line 1 slot 0", "shown 1 flags 16 sync 0 line 1 slot 1", "shown 1 flags 16 sync 0 line 1 slot 0"])
+        r = p.go(*timed, L, "shell", "now=9000", L, "shell", L, "shell", "timing")
+        check("sync: L twice tries again", r[3:], ["shown 1 " + ONE, "shown 0 flags 40 sync 1 line 0 slot 0", "shown 1 flags 128 sync 0 line 0 slot 0", "timing 1"])
+        os.chmod(p.path("s.lrc"), 0o400)
+        r = p.go(*timed, L, "shell", "now=100", L, "shell", "chmod=384=" + p.path("s.lrc"), L, "shell", "timing")
+        check("sync: and when that works, nothing is left to say", (r[3:], p.get("s.lrc")), (["shown 1 " + ONE, "shown 1 flags 40 sync 1 line 0 slot 0", "shown 0 flags 128 sync 0 line 0 slot 0", "timing 0"], TWO))
+        again("s")
+        os.chmod(p.path("s.lrc"), 0o400)
+        r = p.go(*timed, "queue=1", "click=1090=87", "shell", "shell", "click=1090=87", "shell", "timing", "list")
+        check("sync: the only track is removed, and no file can be written", r[5:], ["shown 1 flags 8 sync 0 line 1 slot 0", "timing 0", "0 tracks"])
+    again("s")
+    r = p.go(*timed, BACK, "shell", "lyrics", L, "shell")
+    check("sync: Backspace takes the time back", (r[3:], p.get("s.lrc")), (["shown 0 flags 0 sync 1 line 0 slot 0", "1000 s1 0", "2000 s2 0", "2 lines, 0 timed", "shown 0 flags 128 sync 0 line 0 slot 0"], "[00:01.00]s1\n[00:02.00]s2\n"))
+    r = p.go(*timed, BACK, "shell", "pos=1700", ENTER, "shell", BACK, "shell", BACK, "shell", "lyrics")
+    check("sync: and again", r[-3:], ["1000 s1 0", "2000 s2 0", "2 lines, 0 timed"])
     p.reset()
 
 
+ACL_DEFAULT = bytes.fromhex("02000000" "01000700ffffffff" "02000700feff0000" "04000500ffffffff" "10000700ffffffff" "20000500ffffffff")   # a folder's: user 65534 rwx
+
+
 def saving(p):
-    """rt_write_whole_file."""
+    """save_file."""
     f = p.path("f")
     check("saving: a new file", (p.go(f"fill={f}=5000"), p.get("f") == "x" * 5000, os.listdir(p.dir)), (["write 1"], True, ["f"]))
     p.put("f", "old\n" * 2000)
@@ -222,8 +292,26 @@ def saving(p):
         check(f"saving: a new file with umask {umask:o}", (p.go(f"fill={p.path('n')}=5", umask=umask), oct(os.stat(p.path("n")).st_mode & 0o777)), (["write 1"], mode))
         os.remove(p.path("n"))
     node = fresh()
-    p.put("f.spicyrift-tmp", "half")
-    check("saving: what an ended player left is cleared away", (p.go(f"fill={f}=5"), p.get("f"), left(), os.stat(f).st_ino != node), (["write 1"], "xxxxx", [], True))
+    check("saving: a new file in its place, and nothing beside it", (p.go(f"fill={f}=5"), p.get("f"), left(), os.stat(f).st_ino != node), (["write 1"], "xxxxx", [], True))
+    long = p.path("n" * 250)
+    check("saving: a name as long as they get", (p.go(f"fill={long}=5", f"fill={long}=6"), p.get(long), left()), (["write 1", "write 1"], "xxxxxx", []))
+    fresh()
+    check("saving: only a new file", (p.go(f"fill={f}=5=3", f"fill={p.path('n')}=5=3"), p.get("f") == old, p.get("n"), left()), (["write 0", "write 1"], True, "xxxxx", []))
+    fresh()
+    check("saving: the names for the new file are taken, and those files stay", (p.go(f"taken=2={f}", f"fill={f}=5"), p.get("f"), [p.get(n) for n in left()]), (["write 1"], "xxxxx", ["", ""]))
+    node = fresh()
+    check("saving: another one each time", (p.go(f"fill={f}=5", f"taken=1={f}", f"fill={f}=6"), p.get("f"), [p.get(n) for n in left()]), (["write 1", "write 1"], "xxxxxx", [""]))
+    node = fresh()
+    try: os.setxattr(f, "user.x", b"1")
+    except OSError: print("not checked: files with attributes (this disk has none)")
+    else: check("saving: a file with attributes, as access lists are, keeps them", (p.go(f"fill={f}=5"), p.get("f"), os.listxattr(f), os.stat(f).st_ino == node, left()), (["write 1"], "xxxxx", ["user.x"], True, []))
+    node = fresh()
+    try: os.setxattr(p.dir, "system.posix_acl_default", ACL_DEFAULT)
+    except OSError: print("not checked: folders with an access list for new files (this disk has none)")
+    else:
+        os.chmod(f, 0o660)
+        check("saving: a file does not get the access list of its folder", (p.go(f"fill={f}=5"), p.get("f"), os.listxattr(f), os.stat(f).st_ino == node, left()), (["write 1"], "xxxxx", [], True, []))
+        os.removexattr(p.dir, "system.posix_acl_default")
     fresh()
     os.link(f, p.path("twin"))
     check("saving: both names of a file stay the same file", (p.go(f"fill={f}=5"), p.get("f"), p.get("twin"), left()), (["write 1"], "xxxxx", "xxxxx", []))
@@ -244,8 +332,12 @@ def saving(p):
     os.link(f, p.path("twin"))
     check("saving: no room inside it, the old text comes back and no more", (p.go("full", f"fill={f}=5000"), p.get("f") == old), (["write 0"], True))
     check("saving: it cannot be read first", (p.go(read, f"fill={f}=5"), p.get("f") == old), (["write 0"], True))
+    check("saving: shorter, and then fsync fails: all of the old text is put back", (p.go(fsync, f"fill={f}=5"), p.get("f") == old), (["write damaged"], True))
     for what, deny in (("fsync", fsync), ("ftruncate", ftruncate), ("close", close)):
         check(f"saving: {what} fails twice, inside", p.go(deny, f"fill={f}=5"), ["write damaged"])
+    fresh()
+    os.link(f, p.path("twin"))
+    check("saving: the old text cannot be put back", p.go("full", "deny=1=400", f"fill={f}=5000"), ["write damaged"])
     p.reset()
 
 
@@ -255,6 +347,10 @@ def auto_sync(p):
     p.put("a.txt", "a\n")
     check("auto: once for every change", p.go(f"scan={p.dir}", "due"), ["due 1"])
     check("auto: without a model it ends, and no .lrc is left", (p.go(f"scan={p.dir}", "due", "thread", "wait", "due", "due"), p.get("a.lrc")), (["due 1", "done 0", "due 0", "due 0"], None))
+    p.put("d.mp3", mp3())
+    check("auto: what failed is not tried again", p.go(f"scan={m}", "due", "thread", "wait", f"scan={p.path('d.mp3')}", "due"), ["due 1", "done 0", "due 0"])
+    os.remove(p.path("d.mp3"))
+    check("auto: the thread cannot be started", p.go(f"scan={m}", "due", "deny=56", "thread", "wait", f"scan={p.path('b.mp3')}", "due"), ["due 1", "done 0", "due 1"])
     p.put("c.mp3", mp3()); p.put("c.txt", "c\n")
     check("auto: a track added later", p.go(f"scan={m}", "due", "thread", "wait", f"scan={p.path('c.mp3')}", "due"), ["due 1", "done 0", "due 1"])
     p.reset()
@@ -280,7 +376,7 @@ def auto_sync(p):
     p.put("a.txt", "hello\n"); p.put("a.lrc", "[00:01.00]by hand\n")
     check("auto: lyrics timed by hand meanwhile stay", (p.go("whisper=" + p.path("a")), p.get("a.lrc")), (["whisper 0"], "[00:01.00]by hand\n"))
     os.remove(p.path("a.lrc"))
-    check("auto: the .lrc cannot be written", (p.go("full", "deny=82", "whisper=" + p.path("a")), p.get("a.lrc")), (["whisper 0"], None))
+    check("auto: the .lrc cannot be written", (p.go("deny=86", "deny=82", "whisper=" + p.path("a")), p.get("a.lrc")), (["whisper 0"], None))
     check("auto: and when it can", p.go("whisper=" + p.path("a")), ["whisper 1"])
     p.reset()
 
@@ -289,7 +385,7 @@ def wiring():
     """What cannot be run here: every player uses the shared functions, and the Android one touches its window under the lock."""
     s = {n: re.sub(r"//[^\n]*", "", open(os.path.join(ROOT, "src", n)).read()) for n in os.listdir(os.path.join(ROOT, "src")) if n.endswith(".kr")}
     for n in ("main.kr", "main_win.kr", "main_fat.kr"):
-        for t in ("if rt_save_current_lrc(rt) == 0 { store64(ui + 0x9A8", "if sync_take(rt + 0x1000) != 0", "if sync_due(rt + 0x1000) != 0", "{ rt_unload_track(rt) }", "store64(rt + 0x1000, st)"):
+        for t in ("{ ui_saved(ui, rt_save_current_lrc(rt)) }", "if ui_timing(ui) == 0 {\n            if sync_take(rt + 0x1000)", "if load64(ui + 0xA8) != 0 { rt_save_current_lrc(rt) }", "if sync_take(rt + 0x1000) != 0", "if sync_due(rt + 0x1000) != 0", "{ rt_unload_track(rt) }", "store64(rt + 0x1000, st)"):
             check(f"wiring: {n}: {t[:40]}", s[n].count(t), 1)
         check(f"wiring: {n} drops the old track first", re.search(r"fn rt_load_current_track\(u64 rt\) \{(.*?)rt_drop_lyrics\(rt\).*?(rt_read_whole_file|syscall_raw\(2)", s[n], re.S) is not None, True)
     a = s["main_android_apk.kr"]
@@ -301,6 +397,12 @@ def wiring():
     ints = "open close closedir munmap rename unlink access fsync ftruncate fchmod usleep pthread_create pthread_mutex_lock AInputQueue_getEvent AInputQueue_preDispatchEvent".split()
     check("wiring: what is an int in C is one here", [f for f in ints if re.search(rf"extern fn {f}\([^\n]*-> i32\n", a) is None], [])
     check("wiring: a line that waits for the next window is not in this one", s["whisper_sync.kr"].count("if li > cur_line { M = line_M; end_line = li }"), 1)
+    for n, t, c in (("main_fat.kr", "if done != sz { rt_munmap(buf, sz + 16); return 0 }", 2), ("main_win.kr", "if done != sz { rt_munmap(buf, sz + 16); return 0 }", 1),
+                    ("main_android_apk.kr", "if got != sz { rt_munmap(buf, sz + 16); return 0 }", 1), ("main.kr", "if got != sz { rt_munmap(buf, sz + 16); return 0 }", 1),
+                    ("main_fat.kr", "rt + 0x1000, stk) == 0 { atomic_store(rt + 0x1010, 0) }", 1), ("main_win.kr", "rt + 0x1000) == 0 { atomic_store(rt + 0x1010, 0) }", 1),
+                    ("main_fat.kr", "if rt_strlen(path) > 250 {", 2), ("main_win.kr", "if rt_strlen(path) > 250 {", 1), ("player_core.kr", "dmb()", 2),
+                    ("main_android_apk.kr", "static u64[134] g_sync", 1), ("auto_sync.kr", "const u64 SYNC_BYTES = 1072", 1), ("win_files.kr", 'if wf_bool("MoveFileA", tmp, real, 0, 0, 0) == 0 { return 0 }', 1)):
+        check(f"wiring: {n}: {t[:50]}", s[n].count(t), c)
     mk = open(os.path.join(ROOT, "Makefile")).read()
     check("wiring: the APK is signed with the project's key", ('--apk-key="$(SPICYRIFT_APK_KEY)"' in mk, "keys/" in open(os.path.join(ROOT, ".gitignore")).read().split()), (True, True))
 

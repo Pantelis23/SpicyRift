@@ -6,11 +6,29 @@
 //   sy + 0x00: the player state       sy + 0x08: the finished pair (mp3 path, +256 lrc path), 0 once it has been taken
 //   sy + 0x10: 1 while the thread runs   sy + 0x18: kr_queue_gen when work was last looked for
 //   sy + 0x20: 1 while a track is being worked on
+//   sy + 0x28: how many tracks it could not do   sy + 0x30: their paths' hashes (the last 128); they are not tried again
+// The block is SYNC_BYTES long.
+const u64 SYNC_BYTES = 1072
 
-// 1 = there is no .lrc beside this track, but a .txt to make one from.
-fn sync_wanted(u64 mp3, u64 lrc256, u64 txt256) -> u64 {
+fn sync_failed(u64 sy, u64 mp3) -> u64 {
+    u64 h = kr_fnv1a_str(mp3)
+    u64 n = load64(sy + 0x28)
+    if n > 128 { n = 128 }
+    u64 i = 0
+    while i < n { if load64(sy + 0x30 + i * 8) == h { return 1 } i = i + 1 }
+    return 0
+}
+
+fn sync_note_failed(u64 sy, u64 mp3) {
+    u64 n = load64(sy + 0x28)
+    store64(sy + 0x30 + (n & 127) * 8, kr_fnv1a_str(mp3))
+    store64(sy + 0x28, n + 1)
+}
+
+// 1 = there is no .lrc beside this track, but a .txt to make one from, and that did not fail before.
+fn sync_wanted(u64 sy, u64 mp3, u64 lrc256, u64 txt256) -> u64 {
     if kr_sibling(lrc256, mp3, ".lrc") == 0 || kr_sibling(txt256, mp3, ".txt") == 0 { return 0 }
-    if rt_file_exists(lrc256) != 0 { return 0 }
+    if rt_file_exists(lrc256) != 0 || sync_failed(sy, mp3) != 0 { return 0 }
     return rt_file_exists(txt256)
 }
 
@@ -23,7 +41,7 @@ fn sync_due(u64 sy) -> u64 {
     u8[256] txt
     u64 tid = 0
     while tid < kr_queue_count(st) {
-        if sync_wanted(kr_queue_path(st, tid), lrc, txt) != 0 { atomic_store(sy + 0x10, 1); return 1 }
+        if sync_wanted(sy, kr_queue_path(st, tid), lrc, txt) != 0 { atomic_store(sy + 0x10, 1); return 1 }
         tid = tid + 1
     }
     return 0
@@ -53,10 +71,10 @@ fn kr_sync_thread(u64 sy) {
         u64 txt = mp3 + 512
         u64 tid = 0
         while kr_queue_copy_path(st, tid, mp3) != 0 {
-            if sync_wanted(mp3, lrc, txt) != 0 {
+            if sync_wanted(sy, mp3, lrc, txt) != 0 {
                 atomic_store(sy + 0x20, 1)
                 u64 ok = 0
-                if kr_whisper_sync_track(mp3, txt, lrc) == 0 { ok = 1 }
+                if kr_whisper_sync_track(mp3, txt, lrc) == 0 { ok = 1 } else { sync_note_failed(sy, mp3) }
                 atomic_store(sy + 0x20, 0)
                 rt_sync_note(mp3, ok)
                 if ok != 0 {

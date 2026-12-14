@@ -1,33 +1,49 @@
-// src/linux_files.kr -- the system calls that save_over.kr needs (Linux x86_64)
+// src/linux_files.kr -- the system calls that save_over.kr needs (Linux x86_64), as sx_*; lx_* in main.kr and main_fat.kr
 
-fn lx_open(u64 path, u64 flags, u64 mode) -> i64 { return syscall_raw(2, path, flags, mode, 0, 0, 0) }
-fn lx_read(i64 fd, u64 buf, u64 n) -> i64 { return syscall_raw(0, fd, buf, n, 0, 0, 0) }
-fn lx_write(i64 fd, u64 buf, u64 n) -> i64 { return syscall_raw(1, fd, buf, n, 0, 0, 0) }
-fn lx_lseek(i64 fd, i64 off, u64 whence) -> i64 { return syscall_raw(8, fd, off, whence, 0, 0, 0) }
-fn lx_close(i64 fd) -> i64 { return syscall_raw(3, fd, 0, 0, 0, 0, 0) }
-fn lx_fsync(i64 fd) -> i64 { return syscall_raw(74, fd, 0, 0, 0, 0, 0) }
-fn lx_ftruncate(i64 fd, u64 n) -> i64 { return syscall_raw(77, fd, n, 0, 0, 0, 0) }
-fn lx_fchmod(i64 fd, u64 mode) -> i64 { return syscall_raw(91, fd, mode, 0, 0, 0, 0) }
-fn lx_rename(u64 oldp, u64 newp) -> i64 { return syscall_raw(82, oldp, newp, 0, 0, 0, 0) }
-fn lx_unlink(u64 path) -> i64 { return syscall_raw(87, path, 0, 0, 0, 0, 0) }
-fn lx_access(u64 path, u64 how) -> i64 { return syscall_raw(21, path, how, 0, 0, 0, 0) }
+fn sx_open(u64 path, u64 flags, u64 mode) -> i64 { return syscall_raw(2, path, flags, mode, 0, 0, 0) }
+fn sx_read(i64 fd, u64 buf, u64 n) -> i64 { return syscall_raw(0, fd, buf, n, 0, 0, 0) }
+fn sx_write(i64 fd, u64 buf, u64 n) -> i64 { return syscall_raw(1, fd, buf, n, 0, 0, 0) }
+fn sx_lseek(i64 fd, i64 off, u64 whence) -> i64 { return syscall_raw(8, fd, off, whence, 0, 0, 0) }
+fn sx_close(i64 fd) -> i64 { return syscall_raw(3, fd, 0, 0, 0, 0, 0) }
+fn sx_fsync(i64 fd) -> i64 { return syscall_raw(74, fd, 0, 0, 0, 0, 0) }
+fn sx_ftruncate(i64 fd, u64 n) -> i64 { return syscall_raw(77, fd, n, 0, 0, 0, 0) }
+fn sx_fchmod(i64 fd, u64 mode) -> i64 { return syscall_raw(91, fd, mode, 0, 0, 0, 0) }
+fn sx_rename(u64 oldp, u64 newp) -> i64 { return syscall_raw(82, oldp, newp, 0, 0, 0, 0) }
+fn sx_unlink(u64 path) -> i64 { return syscall_raw(87, path, 0, 0, 0, 0, 0) }
+fn sx_access(u64 path, u64 how) -> i64 { return syscall_raw(21, path, how, 0, 0, 0, 0) }
 
 // Permissions, number of names, owner and group of an open file
-fn lx_stat4(i64 fd, u64 out4) -> i64 {
+fn sx_stat4(i64 fd, u64 out4) -> i64 {
     u8[256] st
     i64 r = syscall_raw(5, fd, st, 0, 0, 0, 0)
     store64(out4 + 0, load32(st + 24) & 0xFFF); store64(out4 + 8, load64(st + 16))
     store64(out4 + 16, load32(st + 28)); store64(out4 + 24, load32(st + 32))
     return r
 }
-fn lx_owned(i64 fd, u64 uid, u64 gid) -> u64 {
+fn sx_owned(i64 fd, u64 uid, u64 gid) -> u64 {
     u64[4] st
-    if lx_stat4(fd, st) != 0 || st[2] != uid || st[3] != gid { return 0 }
+    if sx_stat4(fd, st) != 0 || st[2] != uid || st[3] != gid { return 0 }
     return 1
 }
-// The file behind `path`, without links, and what lx_stat4 says about it. 0 = there is none.
-fn lx_real(u64 path, u64 out1024, u64 out4) -> u64 {
-    i64 fd = lx_open(path, 0x280000, 0)                   // O_PATH|O_CLOEXEC
+// 1 = the file has no attribute. An access list is one; SELinux's, which all files have, does not count.
+fn sx_plain(u64 path) -> u64 {
+    u8[2048] names
+    i64 n = 0
+    n = syscall_raw(194, path, names, 2048, 0, 0, 0)
+    if n == 0 - 34 { return 0 }           // ERANGE: more than fit here
+    i64 i = 0
+    while i < n {
+        if kr_path_eq(names + i, "security.selinux") == 0 { return 0 }
+        while load8(names + i) != 0 { i = i + 1 }
+        i = i + 1
+    }
+    return 1
+}
+// The new file may have got an access list from its folder that the old one does not have.
+fn sx_alike(u64 real, u64 tmp) -> u64 { return sx_plain(real) & sx_plain(tmp) }
+// The file behind `path`, without links, and what sx_stat4 says about it. 0 = there is none.
+fn sx_real(u64 path, u64 out1024, u64 out4) -> u64 {
+    i64 fd = sx_open(path, 0x280000, 0)                   // O_PATH|O_CLOEXEC
     if fd < 0 { return 0 }
     u8[40] link
     u64 p = rt_strcpy(link, "/proc/self/fd/", 30)
@@ -35,10 +51,17 @@ fn lx_real(u64 path, u64 out1024, u64 out4) -> u64 {
     while div > 1 && fd / div == 0 { div = div / 10 }
     while div > 0 { store8(link + p, 48 + (fd / div) % 10); p = p + 1; div = div / 10 }
     store8(link + p, 0)
-    i64 r = lx_stat4(fd, out4)
+    i64 r = sx_stat4(fd, out4)
     i64 n = syscall_raw(89, link, out1024, 1024, 0, 0, 0)
-    lx_close(fd)
+    sx_close(fd)
     if r < 0 || n <= 0 || n >= 1000 { return 0 }
     store8(out1024 + n, 0)
     return 1
+}
+fn sx_id() -> u64 { return syscall_raw(186, 0, 0, 0, 0, 0, 0) }          // gettid
+// A file system without hard links says EPERM or EOPNOTSUPP
+fn sx_put_new(u64 tmp, u64 path) -> i64 {
+    if syscall_raw(86, tmp, path, 0, 0, 0, 0) == 0 { sx_unlink(tmp); return 0 }
+    if sx_access(path, 0) == 0 { return 0 - 1 }
+    return sx_rename(tmp, path)
 }

@@ -5,12 +5,12 @@ All notable changes to **SpicyRift** are documented in this file.
 ## Unreleased
 
 ### Fixed
-- **Saving lyrics:** a `.lrc` is written whole or not at all. A full disk or a crash leaves the old file, a read-only one is not replaced, and `COULD NOT SAVE THE .lrc FILE` says so. Saving keeps permissions, links and the file's other names.
-- **SYNC mode:** only the lines that were timed change. Word times move with their line, and tags and lines that are not shown stay as they were. Changes are saved before the player goes on to the next track, and a saved `.lrc` is used right away instead of after a restart.
-- **Queue:** removing a track no longer leaves another track's lyrics or path behind. A path that is too long is left out instead of being cut off. `×` on the last track stops it instead of starting it again.
+- **Saving lyrics:** a `.lrc` is written whole or not at all. A full disk or a crash leaves the old file, a read-only one is not replaced, and `COULD NOT SAVE THE .lrc FILE` says so. Saving keeps permissions, links and the file's other names, on Windows too. Lyrics from inside an MP3 do not replace a `.lrc` that has something else in it.
+- **SYNC mode:** only the lines that were timed change. Word times move with their line, and tags and lines that are not shown stay as they were. Changes are saved before the track is left in any way: next, previous, the queue, its removal, its end, or closing the player. If they cannot be saved, the player stays there once and says so. `Backspace` takes the time of the line back too. A saved `.lrc` is used right away instead of after a restart.
+- **Queue:** removing a track no longer leaves another track's lyrics or path behind. A path that is too long is left out instead of being cut off, also in a folder. `×` on the last track stops it instead of starting it again.
 - **Lyrics files:** the mark that some editors put at the start of a file is not shown as a line. On Android, `.flac` and `.opus` tracks find their lyrics.
 - **Windows and the fat binary:** a track that cannot be loaded no longer plays or shows the one before it.
-- **Automatic lyrics sync:** tracks that were added later are synced too. Very long lyrics no longer overflow its buffers, and a `.lrc` that was made meanwhile is not overwritten.
+- **Automatic lyrics sync:** tracks that were added later are synced too. Very long lyrics no longer overflow its buffers, and a `.lrc` that was made meanwhile is not overwritten. A track that could not be synced is not tried again at every change of the queue.
 - **Android:** the window, the input queue and the activity are used under one lock, so that rotating or leaving the app no longer races with drawing. Commands from the notification and headset are not lost when several come at once.
 
 ### Changed

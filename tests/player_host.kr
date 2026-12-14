@@ -1,17 +1,28 @@
 // tests/player_host.kr -- the Linux player without its window, driven by the steps on the command line. run_checks.py
 // puts this behind src/main.kr, whose main() it renames, and takes the window's events from here.
-//   add=<path> scan=<path> rm=<slot> up=<slot> down=<slot> jump=<slot> shuffle        the queue
-//   load  lyrics  time=<line>=<ms>  save  src                                         the lyrics of the current track
-//   key=<key code> at=<ms> ended step flags sync?                                     kr_app_step, and what it asks for
-//   write=<path>=<text> full big=<path>=<bytes>                                       rt_write_whole_file
-//   deny=<n>   system call n fails from here on       whisper=<name>   kr_whisper_sync_track on <name>.mp3
-//   due take thread                                                                   the auto-sync
+//   scan=<path> addraw=<path> rm=<slot> up=<slot> jump=<slot> dur=<track>=<ms> shuffle list gen    the queue
+//   load  unload  lyrics  time=<line>=<ms>  save  sib=<path>                          the lyrics of the current track
+//   key=<key code> then=<key code> click=<x>=<y> close mpris=<n> pos=<ms> ended step                  kr_app_step, and what it asks for
+//   queue=<0|1> now=<ms> timing shell        the step, and then what the shell does with its flags (loading and saving)
+//   fill=<path>=<bytes>[=<how>] full                                                  save_file, on a disk that gets full
+//   taken=<n>=<path>  the next n names for a new file beside this one exist already
+//   chmod=<decimal>=<path>
+//   deny=<n>[=<k>]   system call n fails from here on (with k only when its third argument is k)
+//   whisper=<name>   kr_whisper_sync_track on <name>.mp3
+//   due take thread wait                                                              the auto-sync
 
 static u64 h_key = 0
+static u64 h_then = 0                                  // the key after it, in the same step
+static u64 h_x = 0
+static u64 h_y = 0
 fn h_poll(u64 _xw, u64 ev) -> u64 {
-    if h_key == 0 { return 0 }
-    store64(ev + 8, h_key)
-    h_key = 0
+    u64 k = h_key
+    h_key = h_then
+    h_then = 0
+    if k == 1 { return 4 }                              // the window is closed
+    if k == 2 { store64(ev + 8, 1); store64(ev + 16, h_x); store64(ev + 24, h_y); return 2 }
+    if k == 0 { return 0 }
+    store64(ev + 8, k)
     return 1
 }
 
@@ -47,6 +58,7 @@ fn main() {
     store64(rt + 0xD0, rt_mmap(8192))
     store64(rt + 0x1000, st)
     store64(ui, st)
+    store64(ui + 0x20, 1120); store64(ui + 0x28, 720)
     kr_queue_clear(st)
     u64 a = 1
     while a < cli_argc {
@@ -59,7 +71,9 @@ fn main() {
                 u64 t = kr_queue_slot_track(st, i)
                 if i == kr_queue_cur_slot(st) { print_str(">") }
                 print(t); print_str(" "); print_str(h_base(kr_queue_path(st, t)))
-                print_str(" "); println_str(h_base(kr_queue_lrc_path(st, t)))
+                print_str(" "); print_str(h_base(kr_queue_lrc_path(st, t)))
+                if kr_queue_get_dur(st, t) != 0 { print_str(f" {kr_queue_get_dur(st, t)} "); print_str(kr_queue_title(st, t)) }
+                print_str("\n")
                 i = i + 1
             }
             println(f"{kr_queue_count(st)} tracks")
@@ -79,18 +93,26 @@ fn main() {
             continue
         }
         if h_is(s, "save") != 0 { println(f"save {rt_save_current_lrc(rt)}"); continue }
-        if h_is(s, "step") != 0 {
+        if h_is(s, "step") != 0 || h_is(s, "shell") != 0 {
             kr_app_step(ui)
+            u64 fl = load64(ui + 0xC0)
+            if h_is(s, "shell") != 0 {
+                if (fl & 16) != 0 { rt_load_current_track(rt) }
+                if (fl & 128) != 0 { ui_saved(ui, rt_save_current_lrc(rt)) }
+                print_str(f"shown {load64(ui + 0x9A8) > load64(ui + 0x80)} ")
+            }
             println(f"flags {load64(ui + 0xC0)} sync {load64(ui + 0xA8)} line {load64(ui + 0xB0)} slot {kr_queue_cur_slot(st)}")
             store64(ui + 0x90, 0)
             continue
         }
+        if h_is(s, "gen") != 0 { println(f"gen {kr_queue_gen(st) & 1}"); continue }
+        if h_is(s, "close") != 0 { h_key = 1; continue }
+        if h_is(s, "timing") != 0 { println(f"timing {ui_timing(ui)}"); continue }
         if h_is(s, "ended") != 0 { store64(ui + 0x90, 1); continue }
         if h_is(s, "due") != 0 { println(f"due {sync_due(rt + 0x1000)}"); continue }
         if h_is(s, "take") != 0 { println(f"take {sync_take(rt + 0x1000)}"); continue }
         if h_is(s, "thread") != 0 {
-            u64 stk = rt_mmap(65536)
-            kr_spawn_thread(fn_addr("kr_sync_thread"), rt + 0x1000, stk + 65536)
+            rt_start_sync(rt)
             continue
         }
         if h_is(s, "wait") != 0 {                       // for the thread's result, or its end
@@ -114,16 +136,42 @@ fn main() {
         v = h_arg(s, "jump"); if v != 0 { kr_queue_jump(st, h_num(v)); continue }
         v = h_arg(s, "time"); if v != 0 { u64 r = h_rest(v); kr_lyrics_set_time_ms(st, h_num(v), h_num(r)); continue }
         v = h_arg(s, "key"); if v != 0 { h_key = h_num(v); continue }
+        v = h_arg(s, "click"); if v != 0 { u64 r = h_rest(v); h_x = h_num(v); h_y = h_num(r); h_key = 2; continue }
+        v = h_arg(s, "mpris"); if v != 0 { store64(ui + 0x88, h_num(v)); continue }
+        v = h_arg(s, "dur"); if v != 0 { u64 r = h_rest(v); kr_queue_set_dur(st, h_num(v), h_num(r)); continue }
+        v = h_arg(s, "queue"); if v != 0 { store64(ui + 0x98, h_num(v)); store64(ui + 0xA0, h_num(v) * 65536); continue }
+        v = h_arg(s, "now"); if v != 0 { store64(ui + 0x80, h_num(v)); continue }
+        v = h_arg(s, "then"); if v != 0 { h_then = h_num(v); continue }
         v = h_arg(s, "pos"); if v != 0 { store64(ui + 0x48, h_num(v)); continue }
         v = h_arg(s, "sib"); if v != 0 { u8[256] o; print_str("sib "); print(kr_sibling(o, v, ".lrc")); print_str(" "); println_str(o); continue }
+        v = h_arg(s, "chmod"); if v != 0 { u64 r = h_rest(v); syscall_raw(90, r, h_num(v), 0, 0, 0, 0); continue }
+        v = h_arg(s, "taken")
+        if v != 0 {
+            u64 r = h_rest(v)
+            u64 was = save_count
+            u64 n = h_num(v)
+            u8[1104] nm
+            while n > 0 { save_tmp_name(nm, r); lx_close(lx_open(nm, 193, 0x180)); n = n - 1 }
+            save_count = was
+            continue
+        }
         v = h_arg(s, "deny")
         if v != 0 {
-            u64[4] f                                    // struct sock_filter: code, jt, jf, k
+            u64[6] f                                    // struct sock_filter: code, jt, jf, k
             f[0] = 0x20                                 // the call's number
             f[1] = 0x15 | (1 << 24) | (h_num(v) << 32)  // another one: skip the next
             f[2] = 0x06 | (0x00050001 << 32)            // EPERM
             f[3] = 0x06 | (0x7FFF0000 << 32)
             u64[2] prog; prog[0] = 4; prog[1] = f
+            u64 k = h_num(h_rest(v))
+            if k != 0 {                                 // only a write of so many bytes: its third argument
+                f[1] = 0x15 | (3 << 24) | (h_num(v) << 32)
+                f[2] = 0x20 | (32 << 32)
+                f[3] = 0x15 | (1 << 24) | (k << 32)
+                f[4] = 0x06 | (0x00050001 << 32)
+                f[5] = 0x06 | (0x7FFF0000 << 32)
+                prog[0] = 6
+            }
             syscall_raw(157, 38, 1, 0, 0, 0, 0)         // PR_SET_NO_NEW_PRIVS
             if syscall_raw(157, 22, 2, prog, 0, 0, 0) != 0 { println_str("NO FILTER"); exit(96) }
             continue
@@ -141,11 +189,15 @@ fn main() {
         }
         v = h_arg(s, "fill")                            // fill=<path>=<bytes>
         if v != 0 {
-            u64 n = h_num(h_rest(v))
+            u64 r1 = h_rest(v)
+            u64 how = 1
+            u64 r2 = h_rest(r1)
+            if load8(r2) != 0 { how = h_num(r2) }
+            u64 n = h_num(r1)
             u64 b = rt_mmap(n + 1)
             u64 i = 0
             while i < n { store8(b + i, 'x'); i = i + 1 }
-            i64 r = rt_write_whole_file(v, b, n)
+            i64 r = save_file(v, b, n, how)
             if r == 0 - 2 { println_str("write damaged") } else { println(f"write {r == 0}") }
             continue
         }

@@ -315,6 +315,65 @@ fn ui_emit_flag(u64 ui, u64 bit) {
 }
 
 // ---------------------------------------------------------------------------
+// Leaving a track while its lines are timed by hand: the times are saved first, and only then it is left.
+//   ui + 0x9A8: until when the failed save is shown   ui + 0x9C0: 1 = a save failed, and the times are in memory only
+//   ui + 0x9B0: what waits for the save (a UI_* number)   ui + 0x9B8: its slot
+// ---------------------------------------------------------------------------
+const u64 UI_NEXT   = 1
+const u64 UI_PREV   = 2
+const u64 UI_JUMP   = 3
+const u64 UI_QUIT   = 4
+const u64 UI_REMOVE = 5
+
+fn ui_do(u64 ui, u64 what, u64 slot) {
+    u64 st = load64(ui + 0x00)
+    if what == UI_QUIT { ui_emit_flag(ui, 1); return }
+    if what == UI_NEXT { kr_queue_next(st) }
+    if what == UI_PREV { kr_queue_prev(st) }
+    if what == UI_JUMP { kr_queue_jump(st, slot) }
+    if what == UI_REMOVE {
+        u64 qscr = load64(ui + 0x808)
+        u64 was_cur = 0
+        if slot == kr_queue_cur_slot(st) { was_cur = 1 }
+        kr_queue_remove(st, slot)
+        u64 nqc = kr_queue_count(st)
+        if qscr > 0 && qscr >= nqc { store64(ui + 0x808, nqc - 1) }
+        if nqc == 0 {
+            store64(ui + 0x808, 0)
+            store64(ui + 0x9C0, 0)
+            store64(ui + 0xD8, 2); ui_emit_flag(ui, 8)
+            return
+        }
+        if was_cur == 0 { return }
+    }
+    store64(ui + 0x9C0, 0)
+    ui_emit_flag(ui, 16) // LOAD_TRACK
+}
+
+// Does it now, or in the next step when the lines have to be saved first. After a save that failed it is not done, and
+// the second time it is: sync mode is off by then.
+fn ui_go(u64 ui, u64 what, u64 slot) {
+    if load64(ui + 0xA8) == 0 { ui_do(ui, what, slot); return }
+    store64(ui + 0xA8, 0)
+    store64(ui + 0x9B0, what)
+    store64(ui + 0x9B8, slot)
+    ui_emit_flag(ui, 128) // SAVE_LRC
+}
+
+// The shell's answer to flag 128
+fn ui_saved(u64 ui, u64 ok) {
+    store64(ui + 0x9C0, 1 - ok)
+    store64(ui + 0x9A8, 0)
+    if ok == 0 { store64(ui + 0x9A8, load64(ui + 0x80) + 5000) }
+}
+
+// 1 = the lyrics on the screen have times that are not in a file yet, so nothing else may be loaded over them.
+fn ui_timing(u64 ui) -> u64 {
+    if load64(ui + 0xA8) != 0 || load64(ui + 0x9B0) != 0 || load64(ui + 0x9C0) != 0 { return 1 }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
 // 1. Input, Events, MPRIS, & Animation Step (Pure KernRift)
 // ---------------------------------------------------------------------------
 @export
@@ -322,6 +381,13 @@ fn kr_app_step(u64 ui) {
     u64 st = load64(ui + 0x00)
     u64 xw = load64(ui + 0x10)
     store64(ui + 0xC0, 0) // clear out_flags
+
+    // What waited for the save
+    u64 waits = load64(ui + 0x9B0)
+    if waits != 0 {
+        store64(ui + 0x9B0, 0)
+        if load64(ui + 0x9C0) == 0 { ui_do(ui, waits, load64(ui + 0x9B8)) }
+    }
 
     // Handle MPRIS command from D-Bus thread
     u64 mcmd = load64(ui + 0x88)
@@ -336,18 +402,14 @@ fn kr_app_step(u64 ui) {
         } else if mcmd == 4 {
             store64(ui + 0xD8, 2); ui_emit_flag(ui, 8) // STOP
         } else if mcmd == 5 {
-            store64(ui + 0xA8, 0) // sync_mode = 0
-            kr_queue_next(st)
-            ui_emit_flag(ui, 16) // LOAD_TRACK
+            ui_go(ui, UI_NEXT, 0)
         } else if mcmd == 6 {
-            store64(ui + 0xA8, 0)
-            kr_queue_prev(st)
-            ui_emit_flag(ui, 16)
+            ui_go(ui, UI_PREV, 0)
         }
     }
 
     // Auto-advance (or Repeat-One) on track end
-    if load64(ui + 0x90) != 0 && kr_queue_count(st) > 0 {
+    if load64(ui + 0x90) != 0 && kr_queue_count(st) > 0 && load64(ui + 0x9B0) == 0 {
         store64(ui + 0x90, 0)
         if load64(ui + 0xA8) != 0 {
             // The song is over before every line was timed: keep what was. The end is reported again, and then it goes on.
@@ -356,22 +418,24 @@ fn kr_app_step(u64 ui) {
         } else if kr_queue_is_repeat(st) != 0 {
             store64(ui + 0xE0, 0)
             ui_emit_flag(ui, 32)
+        } else if load64(ui + 0x9C0) != 0 {
+            // The times could not be saved, and the next track would end them: wait for somebody
+            store64(ui + 0x9A8, load64(ui + 0x80) + 5000)
         } else {
-            kr_queue_next(st)
-            ui_emit_flag(ui, 16)
+            ui_do(ui, UI_NEXT, 0)
         }
     }
 
     // Drain X11 events directly via x11_wire.kr
     u64 ev = ui + 0x100
     u64 guard = 0
-    while guard < 64 {
+    while guard < 64 && load64(ui + 0x9B0) == 0 {
         guard = guard + 1
         u64 et = kr_x11_poll_event(xw, ev)
         if et == 0 { break }
 
         if et == 4 {
-            ui_emit_flag(ui, 1) // QUIT
+            ui_go(ui, UI_QUIT, 0)
             break
         } else if et == 3 {
             u64 nw = load64(ev + 8)
@@ -386,17 +450,17 @@ fn kr_app_step(u64 ui) {
             u64 ks = load64(ev + 8)
             u64 sm = load64(ui + 0xA8)
             if ks == 0xFF1B {
-                ui_emit_flag(ui, 1) // Escape -> QUIT
+                ui_go(ui, UI_QUIT, 0) // Escape
             } else if ks == 0x0020 || ks == 0x1008FF14 || ks == 0x1008FF31 {
                 ui_emit_flag(ui, 4) // Space / AudioPlay / AudioPause -> TOGGLE_PLAY
             } else if ks == 0x1008FF15 {
                 store64(ui + 0xD8, 2); ui_emit_flag(ui, 8) // AudioStop
             } else if ks == 110 || ks == 78 || ks == 0x1008FF17 {
                 // 'n' / 'N' / AudioNext
-                kr_queue_next(st); ui_emit_flag(ui, 16)
+                ui_go(ui, UI_NEXT, 0)
             } else if ks == 112 || ks == 80 || ks == 0x1008FF16 {
                 // 'p' / 'P' / AudioPrev
-                kr_queue_prev(st); ui_emit_flag(ui, 16)
+                ui_go(ui, UI_PREV, 0)
             } else if ks == 0xFF53 {
                 // Right -> seek +5000ms
                 store64(ui + 0xE0, load64(ui + 0x48) + 5000); ui_emit_flag(ui, 32)
@@ -466,7 +530,7 @@ fn kr_app_step(u64 ui) {
             } else if ks == 0xFF08 && sm != 0 {
                 // BackSpace in sync mode
                 u64 si = load64(ui + 0xB0)
-                if si > 0 { store64(ui + 0xB0, si - 1) }
+                if si > 0 { kr_lyrics_undo_time(st, si - 1); store64(ui + 0xB0, si - 1) }
             }
         } else if et == 2 && load64(ev + 8) == 1 {
             // Left Mouse ButtonPress
@@ -503,11 +567,11 @@ fn kr_app_step(u64 ui) {
             if my >= bar_y + 36 && my <= bar_y + 84 {
                 i64 cx = main_w / 2
                 if mx >= cx - 105 && mx <= cx - 45 {
-                    kr_queue_prev(st); ui_emit_flag(ui, 16)
+                    ui_go(ui, UI_PREV, 0)
                 } else if mx >= cx - 30 && mx <= cx + 30 {
                     ui_emit_flag(ui, 4)
                 } else if mx >= cx + 45 && mx <= cx + 105 {
-                    kr_queue_next(st); ui_emit_flag(ui, 16)
+                    ui_go(ui, UI_NEXT, 0)
                 } else if mx >= main_w - 236 && mx <= main_w - 118 {
                     store64(ui + 0xF0, 2)
                     i64 vx = mx - (main_w - 232)
@@ -555,20 +619,9 @@ fn kr_app_step(u64 ui) {
                             } else if mx >= main_w + 242 && mx < main_w + 270 {
                                 kr_queue_move(st, s, 1)
                             } else if mx >= main_w + 270 && mx < main_w + 302 {
-                                u64 was_cur = 0
-                                if s == kr_queue_cur_slot(st) { was_cur = 1 }
-                                kr_queue_remove(st, s)
-                                u64 nqc = kr_queue_count(st)
-                                if qscr > 0 && qscr >= nqc { store64(ui + 0x808, nqc - 1) }
-                                if nqc == 0 {
-                                    store64(ui + 0xA8, 0)
-                                    store64(ui + 0x808, 0)
-                                    store64(ui + 0xD8, 2); ui_emit_flag(ui, 8)
-                                } else if was_cur != 0 {
-                                    ui_emit_flag(ui, 16)
-                                }
+                                if s == kr_queue_cur_slot(st) { ui_go(ui, UI_REMOVE, s) } else { ui_do(ui, UI_REMOVE, s) }
                             } else {
-                                kr_queue_jump(st, s); ui_emit_flag(ui, 16)
+                                ui_go(ui, UI_JUMP, s)
                             }
                             break
                         }
@@ -671,9 +724,6 @@ fn kr_app_step(u64 ui) {
     if qa < 0 { qa = 0 }
     if qa > 65536 { qa = 65536 }
     store64(ui + 0xA0, qa)
-
-    // The lines that were being timed belong to the track that was left
-    if (load64(ui + 0xC0) & 16) != 0 { store64(ui + 0xA8, 0) }
 
     // Tick scroll & palette physics
     kr_anim_tick(st, dt, load64(ui + 0x48))
@@ -818,7 +868,7 @@ fn kr_app_render(u64 ui) {
     if load64(ui + 0x80) < load64(ui + 0x9A8) {
         ui_rect_a(ui, 0, 0, main_w, 34, (235 << 24) | 0x9C1C2C)
         ui_set_clip(ui, main_w, bar_y)
-        ui_text(ui, font16, 20, 22, (244 << 32) | (255 << 24) | 0xFFFFFF, "COULD NOT SAVE THE .lrc FILE -- press L twice to try again")
+        ui_text(ui, font16, 20, 22, (244 << 32) | (255 << 24) | 0xFFFFFF, "COULD NOT SAVE THE .lrc FILE -- L twice tries again, leaving the track now loses the times")
     }
 
     // 3. Spicy Lyrics viewport

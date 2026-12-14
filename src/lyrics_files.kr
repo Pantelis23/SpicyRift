@@ -1,7 +1,8 @@
 // src/lyrics_files.kr -- loading the lyrics files, and saving the times set by hand (the desktop players)
 //
-// The shell provides rt_read_whole_file, rt_write_whole_file, rt_mmap and rt_munmap.
+// The shell provides rt_read_whole_file, rt_mmap and rt_munmap.
 //   rt + 0xE0: the text the lyrics were parsed from   rt + 0xE8: its length   rt + 0xF0: what was mapped for it
+//   rt + 0xF8: 1 = they came out of the mp3
 //   rt + 0x1000: what auto_sync.kr shares with its thread
 
 fn rt_drop_lyrics(u64 rt) {
@@ -10,6 +11,7 @@ fn rt_drop_lyrics(u64 rt) {
     store64(rt + 0xE0, 0)
     store64(rt + 0xE8, 0)
     store64(rt + 0xF0, 0)
+    store64(rt + 0xF8, 0)
 }
 
 // Shows this text, and keeps it: sync mode writes it back with the new times.
@@ -41,7 +43,7 @@ fn rt_load_lyrics(u64 rt, u64 tid, u64 mp3, u64 mp3_len) {
         u64 ubuf = rt_mmap(65536)
         if ubuf == 0 { return }
         u64 ulen = kr_id3_extract_uslt(mp3, mp3_len, ubuf, 65500)
-        if ulen > 0 { rt_use_lyrics(rt, ubuf, ulen, 65536) } else { rt_munmap(ubuf, 65536) }
+        if ulen > 0 { rt_use_lyrics(rt, ubuf, ulen, 65536); store64(rt + 0xF8, 1) } else { rt_munmap(ubuf, 65536) }
     }
 }
 
@@ -58,7 +60,9 @@ fn rt_save_current_lrc(u64 rt) -> u64 {
     u64 out = rt_mmap(cap)
     if out == 0 { return 0 }
     u64 n = kr_lrc_retime(st, src, len, out)
-    if rt_write_whole_file(lrc, out, n) != 0 { rt_munmap(out, cap); return 0 }
+    u64 how = 1
+    if load64(rt + 0xF8) != 0 { how = 3 }                 // a .lrc that is there has something else in it
+    if save_file(lrc, out, n, how) != 0 { rt_munmap(out, cap); return 0 }
     kr_queue_set_lrc(st, tid, lrc)
     rt_use_lyrics(rt, out, n, cap)
     return 1

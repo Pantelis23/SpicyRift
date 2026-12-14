@@ -1,5 +1,5 @@
 // src/player_core.kr -- Pure W^X Re-entrant KernRift Core for SpicyRift MP3 Player
-// Zero writable statics: all mutable state lives in caller-provided 256 KiB arena `st`.
+// Zero writable statics: all mutable state lives in caller-provided 512 KiB arena `st`.
 // Owns:
 //   - ApexSans ARF1 font blobs (16/24/32 px)
 //   - Infinite circular track queue + Fisher-Yates shuffle + reorder/remove
@@ -9,7 +9,7 @@
 import "font_data_24.kr"
 
 // ---------------------------------------------------------------------------
-// State Arena Layout (within caller-owned 256 KiB RW buffer `st`)
+// State Arena Layout (within caller-owned 512 KiB RW buffer `st`)
 //   0x0000: q_count        (u64)
 //   0x0008: q_cur          (u64)
 //   0x0010: q_shuffle      (u64)
@@ -32,6 +32,8 @@ import "font_data_24.kr"
 //   0x28000: lyr_word_start_ms (256 * 32 * u64)
 //   0x38000: lyr_word_end_ms   (256 * 32 * u64)
 //   0x48000: lyr_word_count    (256 * u64)
+//   0x48800: lyr_was_time      (256 * u64) the time before it was set by hand
+//   0x49000: lyr_was_flag      (256 * u64)
 // ---------------------------------------------------------------------------
 
 fn kr_strcpy_cap(u64 dst, u64 src, u64 cap) {
@@ -309,6 +311,7 @@ fn kr_queue_remove(u64 st, u64 slot) -> u64 {
     if slot >= cnt { return 0 }
     u64 gone = load64(st + 0x200 + slot * 8)
     atomic_store(st + 0x40, atomic_load(st + 0x40) + 1)
+    dmb()                                                 // ARM64 could move a track before the number is odd
     u64 t = gone
     while t + 1 < cnt {
         kr_copy256(st + 0x1A00 + t * 256, st + 0x1A00 + (t + 1) * 256)
@@ -349,6 +352,7 @@ fn kr_queue_copy_path(u64 st, u64 tid, u64 out256) -> u64 {
         if (g & 1) == 0 {
             u64 there = 0
             if tid < atomic_load(st + 0x00) { there = 1; kr_copy256(out256, st + 0x9A00 + tid * 256) }
+            dmb()                                         // and read the number again before the path
             if atomic_load(st + 0x40) == g { return there }
         }
     }
@@ -763,8 +767,18 @@ fn kr_lyrics_time_ms(u64 st, u64 idx) -> u64 {
 @export
 fn kr_lyrics_set_time_ms(u64 st, u64 idx, u64 t_ms) {
     if idx < load64(st + 0x18) {
+        store64(st + 0x48800 + idx * 8, load64(st + 0xA00 + idx * 8))
+        store64(st + 0x49000 + idx * 8, load64(st + 0x1200 + idx * 8))
         store64(st + 0xA00 + idx * 8, t_ms)
         store64(st + 0x1200 + idx * 8, 1)
+    }
+}
+
+// Takes back the last time that was set for this line.
+fn kr_lyrics_undo_time(u64 st, u64 idx) {
+    if idx < load64(st + 0x18) {
+        store64(st + 0xA00 + idx * 8, load64(st + 0x48800 + idx * 8))
+        store64(st + 0x1200 + idx * 8, load64(st + 0x49000 + idx * 8))
     }
 }
 

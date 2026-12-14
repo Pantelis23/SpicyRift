@@ -52,6 +52,8 @@ extern fn close(i64 fd) -> i32
 extern fn fsync(i64 fd) -> i32
 extern fn ftruncate(i64 fd, i64 len) -> i32
 extern fn fchmod(i64 fd, u64 mode) -> i32
+extern fn link(u64 oldp, u64 newp) -> i32
+extern fn gettid() -> i32
 extern fn fstat(i64 fd, u64 st) -> i32
 extern fn stat(u64 path, u64 st) -> i32
 extern fn rename(u64 oldp, u64 newp) -> i32
@@ -109,7 +111,7 @@ static u64 g_seek_req     = 0
 static u64 g_seek_ms      = 0
 static u64 g_reload_req     = 0
 static u64 g_unload_req     = 0
-static u64[8] g_sync          // what auto_sync.kr shares with its thread
+static u64[134] g_sync        // what auto_sync.kr shares with its thread
 static u64 g_use_mdk        = 0
 static u64 g_touch_logged   = 0
 static u64 g_notif_dirty    = 0
@@ -307,6 +309,7 @@ fn rt_read_whole_file(u64 path, u64 out_sz) -> u64 {
     if buf == 0 { close(fd); return 0 }
     u64 got = sp_read_all(fd, buf, sz)
     close(fd)
+    if got != sz { rt_munmap(buf, sz + 16); return 0 }    // lyrics must not be made from half a text
     store8(buf + got, 0)
     store64(out_sz, got)
     return buf
@@ -325,6 +328,12 @@ fn lx_ftruncate(i64 fd, u64 n) -> i64 { return ftruncate(fd, n) }
 // The files on /sdcard have the permissions that Android gives them, and refuse any others.
 fn lx_fchmod(i64 fd, u64 mode) -> i64 { fchmod(fd, mode); return 0 }
 fn lx_rename(u64 oldp, u64 newp) -> i64 { return rename(oldp, newp) }
+fn lx_put_new(u64 tmp, u64 path) -> i64 {
+    if link(tmp, path) == 0 { unlink(tmp); return 0 }
+    if access(path, 0) == 0 { return 0 - 1 }              // else /sdcard, which has no hard links
+    return rename(tmp, path)
+}
+fn lx_id() -> u64 { return gettid() }
 fn lx_unlink(u64 path) -> i64 { return unlink(path) }
 fn lx_access(u64 path, u64 how) -> i64 { return access(path, how) }
 fn lx_owned(i64 fd, u64 uid, u64 gid) -> u64 {
@@ -332,6 +341,7 @@ fn lx_owned(i64 fd, u64 uid, u64 gid) -> u64 {
     if fstat(fd, st) != 0 || load32(st + 24) != uid || load32(st + 28) != gid { return 0 }
     return 1
 }
+fn lx_alike(u64 _real, u64 _tmp) -> u64 { return 1 }
 fn lx_real(u64 path, u64 out1024, u64 out4) -> u64 {
     u8[256] st
     if stat(path, st) != 0 { return 0 }
@@ -347,7 +357,6 @@ fn lx_real(u64 path, u64 out1024, u64 out4) -> u64 {
     return 1
 }
 
-fn rt_write_whole_file(u64 path, u64 buf, u64 len) -> i64 { return save_file(path, buf, len) }
 
 fn rt_file_exists(u64 path) -> u64 {
     if access(path, 4) == 0 { return 1 }
