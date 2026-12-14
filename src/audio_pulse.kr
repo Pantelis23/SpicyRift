@@ -208,7 +208,7 @@ fn pa_wait_reply(u64 au, u64 want_tag) -> i64 {
 // ---------------------------------------------------------------------------
 // Exported Pure-KernRift Audio API
 // ---------------------------------------------------------------------------
-// Takes 2 seconds at most for each answer of the server: the caller must not hold a lock that the window needs.
+// Takes 10 seconds at most for each answer of the server: the caller must not hold a lock that the window needs.
 fn kr_audio_open(u64 au, u64 sock_path, u64 sample_rate) -> i64 {
     i64 r = pa_open(au, sock_path, sample_rate)
     if r < 0 { kr_audio_close(au) }
@@ -223,7 +223,7 @@ fn pa_open(u64 au, u64 sock_path, u64 sample_rate) -> i64 {
     i64 fd = syscall_raw(41, 1, 1, 0, 0, 0, 0)
     if fd < 0 { return 0 - 1 }
     u64[2] tv
-    tv[0] = 2; tv[1] = 0
+    tv[0] = 10; tv[1] = 0
     syscall_raw(54, fd, 1, 20, tv, 16, 0)                 // setsockopt(SOL_SOCKET, SO_RCVTIMEO): one that never answers
 
     // Build struct sockaddr_un at au + 0x20: u16 sun_family=1, char sun_path[108]

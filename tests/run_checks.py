@@ -38,6 +38,7 @@ def build(tmp, main, host, target):
     if target == "linux":
         sub(main, '"/usr/bin/kdialog"', '"./kdialog"')
         sub("linux_files.kr", "t < end && t < 600", "t < end && t < 70")  # 7 seconds and not a minute
+        sub("audio_pulse.kr", "tv[0] = 10;", "tv[0] = 2;")
     else: sub("win_files.kr", 'wf_call("ReplaceFileA", a, 6)', "h_replace(a)")
     code = open(os.path.join(src, main)).read() + "\n" + open(os.path.join(HERE, host)).read()
     if "static u64 cli_argc" not in code: code += "\nstatic u64 cli_argc = 0\nstatic u64 cli_argv = 0\n"
@@ -453,9 +454,10 @@ def windows(p):
     check("saving: a new file in a folder with a long name", (p.go(f"fill={win(deep)}\\n.lrc=5=1"), p.get(deep + "/n.lrc"), os.listdir(p.path(deep))), (["write 1"], "xxxxx", ["n.lrc"]))
     node = os.stat(p.path(deep + "/n.lrc")).st_ino
     check("saving: and over it, with a new file", (p.go(f"fill={win(deep)}\\n.lrc=6=1"), p.get(deep + "/n.lrc"), os.listdir(p.path(deep)), os.stat(p.path(deep + "/n.lrc")).st_ino != node), (["write 1"], "xxxxxx", ["n.lrc"], True))
-    name = "g" * (240 - len(win("")))                                      # .spicyrift-36-1.tmp fits, and with .old it does not
-    p.put(name + "/n.lrc", old)
-    check("saving: no copy of the old file stays in a folder with a long name", (p.go(f"fill={win(name)}\\n.lrc=6=1"), p.get(name + "/n.lrc"), os.listdir(p.path(name))), (["write 1"], "xxxxxx", ["n.lrc"]))
+    for n in range(230, 242):                                              # .spicyrift-36-1.tmp fits into most, and with .old into fewer
+        name = "g" * (n - len(win("")))
+        p.put(name + "/n.lrc", old)
+        check(f"saving: no copy of the old file stays in a folder whose name has {n} letters", (p.go(f"fill={win(name)}\\n.lrc=6=1"), p.get(name + "/n.lrc"), os.listdir(p.path(name))), (["write 1"], "xxxxxx", ["n.lrc"]))
     mine = [f"~{i}.tmp{e}" for i in range(1, 10) for e in ("", ".old", ".ol0") if i < 4 or e]      # ~4.tmp is free, and ~4.tmp.old is not
     for n in mine: p.put(deep + "/" + n, n)
     check("saving: names that are taken there stay", (p.go(f"fill={win(deep)}\\n.lrc=7=1", f"fill={win(deep)}\\m.lrc=5=1"), p.get(deep + "/n.lrc"), p.get(deep + "/m.lrc"), sorted(os.listdir(p.path(deep))), [p.get(deep + "/" + n) for n in mine]), (["write 1", "write 1"], "xxxxxxx", "xxxxx", sorted(mine + ["n.lrc", "m.lrc"]), mine))
