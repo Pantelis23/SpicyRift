@@ -11,7 +11,8 @@
 //   whisper=<name>   kr_whisper_sync_track on <name>.mp3
 //   ending: as in the player, the end is reported in every step until another track is loaded
 //   due take thread wait fails=<n>                                                    the auto-sync
-//   putnew=<tmp>=<path>  signal=<n>                                                   lx_put_new, the signals that end a program
+//   putnew=<tmp>=<path>                                                               lx_put_new
+//   hold signal=<n> hang=<n> dialog                                                   the signals that end a program
 
 static u64 h_key = 0
 static u64 h_then = 0                                  // the key after it, in the same step
@@ -27,6 +28,14 @@ fn h_poll(u64 _xw, u64 ev) -> u64 {
     if k == 0 { return 0 }
     store64(ev + 8, k)
     return 1
+}
+
+fn h_thread(u64 sp) {
+    u64 flags = 0x10F00
+    asm {
+        "0x31 0xD2"; "0x45 0x31 0xD2"; "0x45 0x31 0xC0"; "0xB8 0x38 0x00 0x00 0x00"; "0x0F 0x05"; "0x48 0x85 0xC0"; "0x75 0x0D";
+        "pop rbx"; "pop rdi"; "call rbx"; "0x31 0xFF"; "0xB8 0x3C 0x00 0x00 0x00"; "0x0F 0x05"
+    } in(flags -> rdi, sp -> rsi) clobbers(rax, rcx, r11, rdx, r8, r10)
 }
 
 static u8[1024] h_val
@@ -151,16 +160,23 @@ fn main() {
         v = h_arg(s, "sib"); if v != 0 { u8[256] o; print_str("sib "); print(kr_sibling(o, v, ".lrc")); print_str(" "); println_str(o); continue }
         v = h_arg(s, "chmod"); if v != 0 { u64 r = h_rest(v); syscall_raw(90, r, h_num(v), 0, 0, 0, 0); continue }
         v = h_arg(s, "putnew"); if v != 0 { u64 r = h_rest(v); println(f"put {lx_put_new(v, r) == 0}"); continue }
-        v = h_arg(s, "signal")
-        if v != 0 {
+        if h_is(s, "hold") != 0 {
             sx_hold_signals(1)
-            print_str(f"signal {sx_signalled()} ")
-            syscall_raw(62, syscall_raw(39, 0, 0, 0, 0, 0, 0), h_num(v), 0, 0, 0, 0)
-            print_str(f"{sx_signalled()} ")
-            println(sx_signalled())
-            sx_hold_signals(0)
+            u64 top = rt_mmap(65536) + 65520
+            store64(top, fn_addr("sx_signal_thread")); store64(top + 8, 0)
+            h_thread(top)
             continue
         }
+        v = h_arg(s, "signal")                          // sent to itself; `hang` is a player that does not ask
+        if v != 0 {
+            print_str(f"signal {sx_signalled()} ")
+            syscall_raw(62, syscall_raw(39, 0, 0, 0, 0, 0, 0), h_num(v), 0, 0, 0, 0)
+            rt_nap(300)
+            println(sx_signalled())
+            continue
+        }
+        v = h_arg(s, "hang"); if v != 0 { syscall_raw(62, syscall_raw(39, 0, 0, 0, 0, 0, 0), h_num(v), 0, 0, 0, 0); rt_nap(8000); println_str("hung"); continue }
+        if h_is(s, "dialog") != 0 { u8[256] o; println(f"dialog {rt_pick_mp3_linux(cli_envp, o, 250)} {sx_signalled()}"); println_str(o); continue }
         v = h_arg(s, "fails")                           // so many tracks that failed: which are known, and does the list stay inside
         if v != 0 {
             u64 sy = rt + 0x1000
@@ -178,7 +194,7 @@ fn main() {
             u64 was = save_count
             u64 n = h_num(v)
             u8[1104] nm
-            while n > 0 { save_tmp_name(nm, r); lx_close(lx_open(nm, 193, 0x180)); n = n - 1 }
+            while n > 0 { save_tmp_name(nm, r, 0); lx_close(lx_open(nm, 193, 0x180)); n = n - 1 }
             save_count = was
             continue
         }

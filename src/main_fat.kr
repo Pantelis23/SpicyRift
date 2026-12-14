@@ -797,11 +797,7 @@ fn rt_pick_mp3_linux(u64 envp, u64 out_path, u64 cap) -> u64 {
     syscall_raw(3, wfd, 0, 0, 0, 0, 0)
     u64 got = 0
     if pid > 0 {
-        while got + 1 < cap {
-            i64 r = syscall_raw(0, rfd, out_path + got, cap - 1 - got, 0, 0, 0)
-            if r <= 0 { break }
-            got = got + r
-        }
+        got = sx_read_dialog(rfd, pid, out_path, cap)
         u64[1] wst
         syscall_raw(61, pid, wst, 0, 0, 0, 0)
     }
@@ -966,7 +962,10 @@ fn main() {
     store64(ui + 0x18, fb); store64(ui + 0x20, win_w); store64(ui + 0x28, win_h)
     store64(ui + 0x30, kr_font_blob(16)); store64(ui + 0x38, kr_font_blob(24)); store64(ui + 0x40, kr_font_blob(32))
     store64(ui + 0x810, rt + 0xB00)
-    if get_target_os() == 2 { win_bind_ui(ui, rt, fb_bytes) } else { sx_hold_signals(1) }
+    if get_target_os() == 2 { win_bind_ui(ui, rt, fb_bytes) } else {
+        sx_hold_signals(1)
+        if rt_spawn_worker(fn_addr("sx_signal_thread"), 0, 0) == 0 { sx_hold_signals(0) }     // nobody would see them
+    }
 
     if kr_queue_count(st) > 0 { rt_load_current_track(rt) }
     rt_spawn_worker(fn_addr("kr_audio_thread"), rt, 0)

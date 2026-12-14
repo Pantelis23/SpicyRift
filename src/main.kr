@@ -715,11 +715,7 @@ fn rt_pick_mp3_linux(u64 envp, u64 out_path, u64 cap) -> u64 {
     syscall_raw(3, wfd, 0, 0, 0, 0, 0)
     u64 got = 0
     if pid > 0 {
-        while got + 1 < cap {
-            i64 r = syscall_raw(0, rfd, out_path + got, cap - 1 - got, 0, 0, 0)
-            if r <= 0 { break }
-            got = got + r
-        }
+        got = sx_read_dialog(rfd, pid, out_path, cap)
         u64[1] wst
         syscall_raw(61, pid, wst, 0, 0, 0, 0) // SYS_wait4
     }
@@ -951,6 +947,10 @@ fn main() {
     // Load initial track & spawn audio + MPRIS2 + background Whisper auto-sync threads
     if kr_queue_count(st) > 0 { rt_load_current_track(rt) }
     sx_hold_signals(1)
+    u64 sstk = rt_mmap(65536)
+    i64 stid = 0 - 1
+    if sstk != 0 { stid = kr_spawn_thread(fn_addr("sx_signal_thread"), 0, sstk + 65536) }
+    if stid < 0 { sx_hold_signals(0) }                    // nobody would see them
     u64 astk = rt_mmap(65536)
     u64 mstk = rt_mmap(65536)
     kr_spawn_thread(fn_addr("kr_audio_thread"), rt, astk + 65536)

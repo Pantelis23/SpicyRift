@@ -4,7 +4,7 @@
     make check                       needs krc, and runs on Linux x86_64
     make check WINE=wine             the Windows code as well
 """
-import os, re, shutil, subprocess, sys, tempfile
+import os, re, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -35,7 +35,8 @@ def build(tmp, main, host, target):
         open(p, "w").write(text.replace(old, new))
     sub(main, "\nfn main() {", "\nfn player_main() {")
     sub("app_ui.kr", "u64 et = kr_x11_poll_event(xw, ev)", "u64 et = h_poll(xw, ev)")
-    if target == "windows": sub("win_files.kr", 'wf_call("ReplaceFileA", a, 6)', "h_replace(a)")
+    if target == "linux": sub(main, '"/usr/bin/kdialog"', '"./kdialog"')
+    else: sub("win_files.kr", 'wf_call("ReplaceFileA", a, 6)', "h_replace(a)")
     code = open(os.path.join(src, main)).read() + "\n" + open(os.path.join(HERE, host)).read()
     if "static u64 cli_argc" not in code: code += "\nstatic u64 cli_argc = 0\nstatic u64 cli_argv = 0\n"
     open(os.path.join(src, main), "w").write(code)
@@ -321,9 +322,7 @@ def saving(p):
         check(f"saving: a new file with umask {umask:o}", (p.go(f"fill={p.path('n')}=5", umask=umask), oct(os.stat(p.path("n")).st_mode & 0o777)), (["write 1"], mode))
         os.remove(p.path("n"))
     n = p.path("n")
-    check("saving: every name beside it is taken: the new file is written directly", (p.go(f"taken=100={n}", f"fill={n}=5"), p.get("n"), len(left())), (["write 1"], "xxxxx", 100))
-    p.reset()
-    check("saving: and is taken away when that fails", (p.go("full", f"taken=100={n}", f"fill={n}=5000"), p.get("n"), len(left())), (["write 0"], None, 100))
+    check("saving: every name beside it is taken", (p.go(f"taken=100={n}", f"fill={n}=5"), p.get("n"), len(left())), (["write 0"], None, 100))
     p.reset()
     os.symlink("gone/far", n)
     check("saving: a link to a file that is not there stays", (p.go(f"fill={n}=5", f"fill={n}=5=3"), os.path.islink(n), os.listdir(p.dir)), (["write 0", "write 0"], True, ["n"]))
@@ -384,9 +383,17 @@ def saving(p):
 
 
 def the_end(p):
-    for n in (1, 2, 15): check(f"end: signal {n} is kept back and seen once", p.go(f"signal={n}"), ["signal 0 1 0"])
-    r = subprocess.run(["nohup", p.exe, "signal=1"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
-    check("end: one that is ignored stays so", r.stdout.split("\n")[0], "signal 0 0 0")
+    for n in (1, 2, 15): check(f"end: signal {n} is kept back and seen", p.go("hold", f"signal={n}"), ["signal 0 1"])
+    start = time.time()
+    check("end: a player that hangs is ended all the same", (p.go("hold", "hang=15"), 2 < time.time() - start < 6), ([143], True))
+    k = p.put("kdialog", f"#!{sys.executable} -I\nprint(next(l for l in open('/proc/self/status') if 'SigBlk' in l) + 'a.mp3')\n"); os.chmod(k, 0o755)   # sh unblocks them itself
+    check("end: the dialog does not keep signals back", p.go("hold", "dialog"), ["dialog 1 0", "SigBlk:\t" + "0" * 16, "a.mp3"])
+    p.put("kdialog", "#!/bin/sh\nkill -TERM $PPID\nexec sleep 20\n")
+    start = time.time()
+    check("end: a signal closes the dialog", (p.go("hold", "dialog"), time.time() - start < 3), (["dialog 0 1", ""], True))
+    p.reset()
+    r = subprocess.run(["nohup", p.exe, "hold", "signal=1"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    check("end: one that is ignored stays so", r.stdout.split("\n")[0], "signal 0 0")
 
 
 def windows(p):
@@ -409,6 +416,8 @@ def windows(p):
     deep = "d" * (244 - len(win("")))                                      # `deep\n` fits, and the name of a file beside it does not
     os.makedirs(p.path(deep))
     check("saving: a new file in a folder with a long name", (p.go(f"fill={win(deep)}\\n.lrc=5=1"), p.get(deep + "/n.lrc"), os.listdir(p.path(deep))), (["write 1"], "xxxxx", ["n.lrc"]))
+    node = os.stat(p.path(deep + "/n.lrc")).st_ino
+    check("saving: and over it, with a new file", (p.go(f"fill={win(deep)}\\n.lrc=6=1"), p.get(deep + "/n.lrc"), os.listdir(p.path(deep)), os.stat(p.path(deep + "/n.lrc")).st_ino != node), (["write 1"], "xxxxxx", ["n.lrc"], True))
     p.reset()
     for n in (242, 248):
         deep = "e" * (n - len(win("")))
@@ -418,6 +427,8 @@ def windows(p):
     p.put("s.mp3", mp3()); p.put("s.lrc", "[00:01.00]a\n[00:02.00]b\n")
     check("sync: the user does not log off after all", (p.go(f"scan={win('')}", "load", "time=0=1500", "sync", "logoff=0"), p.get("s.lrc")), (["2011 ms", "logoff"], "[00:01.00]a\n[00:02.00]b\n"))
     check("sync: the user logs off", (p.go(f"scan={win('')}", "load", "time=0=1500", "logoff=0", "sync", "logoff=0", "logoff=1"), p.get("s.lrc")), (["2011 ms", "logoff", "logoff", "logoff"], "[00:01.50]a\n[00:02.00]b\n"))
+    p.reset(); p.put("a.mp3", mp3()); p.put("a.txt", "a\n"); p.put("b.mp3", mp3()); p.put("b.txt", "b\n")
+    check("auto: the thread runs, and again", p.go(f"scan={win('')}a.mp3", "due", "thread", "wait", f"scan={win('')}b.mp3", "due", "thread", "wait", "due"), ["due 1", "ended, 1 failed", "due 1", "ended, 2 failed", "due 0"])
     p.reset()
 
 
@@ -482,8 +493,8 @@ def wiring():
                     ("main_android_apk.kr", "if got != sz { rt_munmap(buf, sz + 16); return 0 }", 1), ("main.kr", "if got != sz { rt_munmap(buf, sz + 16); return 0 }", 1),
                     ("main_fat.kr", "if ok == 0 { atomic_store(rt + 0x1010, 0) }", 1), ("main_win.kr", "g_sync_pair) == 0 { atomic_store(rt + 0x1010, 0) }", 1),
                     ("main.kr", "g_sync_turn = 1 - g_sync_turn", 1), ("main.kr", "+ 65536 + g_sync_turn * 65536)", 1), ("main_fat.kr", "g_sync_turn = 1 - g_sync_turn", 1), ("main_fat.kr", "g_sync_stks + g_sync_turn * 65536)", 1),
-                    ("main.kr", "if sx_signalled() != 0 { break }", 1), ("main_fat.kr", "if sx_signalled() != 0 { break }", 1), ("main.kr", "sx_hold_signals(1)", 1), ("main_fat.kr", "sx_hold_signals(1)", 1),
-                    ("main.kr", "sx_hold_signals(0)", 1), ("main_fat.kr", "sx_hold_signals(0)", 1), ("main_fat.kr", "win_bind_ui(ui, rt, fb_bytes)", 1), ("main_win.kr", "win_bind_ui(ui, rt, fb_bytes)", 1),
+                    ("main.kr", "if sx_signalled() != 0 { break }", 1), ("main_fat.kr", "if sx_signalled() != 0 { break }", 1), ("main.kr", "sx_hold_signals(1)\n    u64 sstk = rt_mmap(65536)\n", 1), ("main.kr", "if stid < 0 { sx_hold_signals(0) }", 1), ("main_fat.kr", "sx_hold_signals(1)\n        if rt_spawn_worker(fn_addr(\"sx_signal_thread\"), 0, 0) == 0 { sx_hold_signals(0) }", 1),
+                    ("main_fat.kr", "win_bind_ui(ui, rt, fb_bytes)", 1), ("main_win.kr", "win_bind_ui(ui, rt, fb_bytes)", 1),
                     ("main_fat.kr", "if rt_strlen(path) > 250 {", 2), ("main_win.kr", "if rt_strlen(path) > 250 {", 1), ("player_core.kr", "dmb()", 2),
                     ("main_android_apk.kr", "static u64[134] g_sync", 1), ("auto_sync.kr", "const u64 SYNC_BYTES = 1072", 1), ("win_files.kr", 'if wf_bool("MoveFileA", tmp, real, 0, 0, 0) == 0 { return 0 }', 1)):
         check(f"wiring: {n}: {t[:50]}", s[n].count(t), c)

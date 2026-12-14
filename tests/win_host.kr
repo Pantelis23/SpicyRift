@@ -3,6 +3,7 @@
 //   fill=<path>=<bytes>=<how>        save_file
 //   lose=<n>   ReplaceFile fails: 1 = the old file has the other name by then (as with error 1177), 2 = nothing has happened
 //   logoff=<n> WM_ENDSESSION
+//   due thread wait                  the auto-sync, which fails as there is no model
 
 static u64 h_lose = 0
 fn h_poll(u64 _xw, u64 _ev) -> u64 { return 0 }
@@ -65,6 +66,13 @@ fn main() {
         }
         if kr_path_eq(s, "load") != 0 { rt_load_current_track(rt); println(f"{kr_queue_get_dur(st, 0)} ms"); continue }
         if kr_path_eq(s, "sync") != 0 { store64(ui + 0xA8, 1); continue }
+        if kr_path_eq(s, "due") != 0 { println(f"due {sync_due(rt + 0x1000)}"); continue }
+        if kr_path_eq(s, "thread") != 0 { rt_start_sync(rt); continue }
+        if kr_path_eq(s, "wait") != 0 {
+            while atomic_load(rt + 0x1010) != 0 { rt_nap(5) }
+            println(f"ended, {load64(rt + 0x1028)} failed")
+            continue
+        }
         v = h_arg(s, "scan"); if v != 0 { rt_scan_path(rt, v); continue }
         v = h_arg(s, "time"); if v != 0 { u64 r = h_rest(v); kr_lyrics_set_time_ms(st, h_num(v), h_num(r)); continue }
         v = h_arg(s, "lose"); if v != 0 { h_lose = h_num(v); continue }

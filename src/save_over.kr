@@ -70,9 +70,9 @@ fn save_put_u64(u64 out, u64 pos, u64 v) -> u64 {
 }
 
 // The name of the new file beside `real`: short, as the old name may be as long as names can be, and another one each time,
-// as lx_rename may leave a file that is the only one
+// as lx_rename may leave a file that is the only one. brief: one of a few letters, for Windows, where a path has 259 at most
 static u64 save_count = 0
-fn save_tmp_name(u64 out1100, u64 real) {
+fn save_tmp_name(u64 out1100, u64 real, u64 brief) {
     u64 cut = 0
     u64 i = 0
     while load8(real + i) != 0 && i < 1023 {
@@ -81,9 +81,12 @@ fn save_tmp_name(u64 out1100, u64 real) {
         i = i + 1
     }
     save_count = save_count + 1
-    u64 p = rt_strcat(out1100, cut, ".spicyrift-", 1060)
-    p = save_put_u64(out1100, p, lx_id())
-    store8(out1100 + p, 45)
+    u64 p = cut
+    if brief != 0 { store8(out1100 + p, 126) } else {
+        p = rt_strcat(out1100, p, ".spicyrift-", 1060)
+        p = save_put_u64(out1100, p, lx_id())
+        store8(out1100 + p, 45)
+    }
     p = save_put_u64(out1100, p + 1, save_count)
     rt_strcat(out1100, p, ".tmp", 1100)
 }
@@ -92,8 +95,7 @@ fn save_tmp_name(u64 out1100, u64 real) {
 // A file with more names than one, of another owner or with an access list would not be the same one any more: that is written inside.
 // how: 1 = wait until it is on the disk; 2 = only when there is no such file yet, also when one is made meanwhile.
 // 0 = saved, -1 = failed. A file that was there has its old text then, and one that was not is still not there.
-// -2 = see 3 at save_inside. Where no other file can be made beside it, as its name would be too long, a new file gets its
-// bytes directly.
+// -2 = see 3 at save_inside.
 fn save_file(u64 path, u64 buf, u64 len, u64 how) -> i64 {
     u8[1024] real
     u8[1104] tmp
@@ -114,10 +116,11 @@ fn save_file(u64 path, u64 buf, u64 len, u64 how) -> i64 {
     if inside == 0 {
         i64 fd = 0 - 1
         u64 tries = 0
+        u64 brief = 0
         while fd < 0 && tries < 100 {                     // one that is there may be the only copy of something
-            save_tmp_name(tmp, real)
+            save_tmp_name(tmp, real, brief)
             fd = lx_open(tmp, 193, mode)                  // O_WRONLY|O_CREAT|O_EXCL
-            if fd < 0 && lx_access(tmp, 0) != 0 { break }
+            if fd < 0 && lx_access(tmp, 0) != 0 { if brief != 0 { break } brief = 1 }     // too long?
             tries = tries + 1
         }
         u64 same = 1
@@ -130,11 +133,6 @@ fn save_file(u64 path, u64 buf, u64 len, u64 how) -> i64 {
             if r == 0 { return 0 }
             if r == 0 - 2 { return 0 - 2 }
             lx_unlink(tmp)
-        } else if there == 0 {
-            fd = lx_open(real, 193, mode)
-            if fd < 0 { return 0 - 1 }
-            if save_fd(fd, buf, len, how) != 0 { return 0 }
-            lx_unlink(real)
         }
         if there == 0 { return 0 - 1 }
     }
