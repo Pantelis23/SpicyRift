@@ -14,8 +14,8 @@
 **SpicyRift** is a vertically sovereign audio player for desktops and Android phones inspired by Spicy Lyrics, written entirely in [KernRift](https://github.com/Heniokhos-Systems/KernRift) (`krc 2.12.1`). From a single codebase it compiles natively into:
 
 - **Linux x86_64 static ELF** (`spicy_player`, **`280 KiB`**, `ldd` → `not a dynamic executable`)
-- **Windows x86_64 PE32+** (`spicy_player.exe`, **`274 KiB`**, zero MSVC/MinGW/external linker)
-- **Universal fat binary** (`spicy_player.krbo`, **`390 KiB`** — single file containing both Linux and Windows slices, runnable via `kr`)
+- **Windows x86_64 PE32+** (`spicy_player.exe`, **`276 KiB`**, zero MSVC/MinGW/external linker)
+- **Universal fat binary** (`spicy_player.krbo`, **`392 KiB`** — single file containing both Linux and Windows slices, runnable via `kr`)
 - **Android ARM64 app** (`SpicyRift.apk`, Android 5.1 and later, written without Java)
 
 ## Features
