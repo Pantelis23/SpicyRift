@@ -585,8 +585,69 @@ def wiring():
     m = s["android_media_svc.kr"]
     check("wiring: Android: headset buttons before Android 8", re.search(r'"setFlags", "\(I\)V"\)\s*if m_flg != 0 \{\s*store64\(args \+ 0, 3\)\s*call_ptr\(fn_call_voi_a, env, g_ams_session, m_flg, args\)', m) is not None, True)
     check("wiring: Android: the service of this package, whatever its name is", (len(re.findall(r'cn_cls, "<init>", "\(Landroid/content/Context;Ljava/lang/String;\)V"\)\s*u64 s_svc = [^\n]*\n\s*if m_cn != 0 && s_svc != 0 \{\s*store64\(args \+ 0, clazz\)', m)), [n for n in s if "org.heniokhos.spicyrift" in s[n]]), (2, []))
-    mk = open(os.path.join(ROOT, "Makefile")).read()
-    check("wiring: the APK is signed with the project's key", ('--apk-key="$(SPICYRIFT_APK_KEY)"' in mk, "keys/" in open(os.path.join(ROOT, ".gitignore")).read().split()), (True, True))
+    check("wiring: git ignores the keys", "keys/" in open(os.path.join(ROOT, ".gitignore")).read().split(), True)
+
+
+# krc for the checks below: writes down how it was called, and "compiles" itself
+FAKE = """#!/bin/sh
+echo "krc $@" >> "$LOG"
+case "$1" in --version) echo "krc $V (KernRift self-hosted compiler)"; exit 0;; --apk-key-info=*) echo "$FP"; exit 0;; esac
+out=
+for a; do [ "$last" = -o ] && out=$a; last=$a; done
+case "$*" in *--emit=apk*) [ -z "$NOAPK" ] || exit 1; echo "an APK" > "$out";; *) cp "$0" "$out";; esac
+"""
+
+
+def tree(top):
+    d = os.path.join(top, "tree")
+    for n in ("src", "assets", "tools"): shutil.copytree(os.path.join(ROOT, n), os.path.join(d, n))
+    for n in ("Makefile", ".gitignore"): shutil.copy(os.path.join(ROOT, n), d)
+    fake = os.path.join(top, "krc")
+    open(fake, "w").write(FAKE)
+    os.chmod(fake, 0o755)
+    env = {k: v for k, v in os.environ.items() if k not in ("SPICYRIFT_APK_KEY", "KERNRIFT_DIR", "MAKEFLAGS", "MAKELEVEL", "MFLAGS", "CI")}
+    env.update(HOME=top, XDG_CONFIG_HOME=top, LOG=os.path.join(top, "log"), V="2.12.1", FP="", NOAPK="")
+    return d, fake, env
+
+
+def making(tmp):
+    """`make apk`: which key signs."""
+    top = os.path.join(tmp, "make")
+    d, fake, env = tree(top)
+    apk, keys, own = os.path.join(d, "SpicyRift.apk"), os.path.join(d, "keys"), os.path.join(top, "own.key")
+    open(own, "w").write("a key\n")
+
+    def run(*args, **more):
+        if os.path.exists(env["LOG"]): os.remove(env["LOG"])
+        open(apk, "w").write("an older one")
+        r = subprocess.run(["make", "-s", "apk", "KRC=" + fake, *args], cwd=d, env=dict(env, **more), capture_output=True, text=True)
+        log = open(env["LOG"]).read() if os.path.exists(env["LOG"]) else ""
+        return (r.returncode, re.findall(r"--apk-key=(\S*)", log) if "--emit=apk" in log else None, os.path.exists(apk) and open(apk).read() == "an APK\n",
+                "note: no keys/spicyrift.key: signed with krc's own key" in r.stdout, "error:" in r.stdout)
+
+    stop, plain = (2, None, False, False, True), (0, [], True, True, False)
+    check("make: no key: krc's own, and a note", run(), plain)
+    check("make: and no keys folder", os.path.exists(keys), False)
+    for v in ("2.12.2", "2.13.0", "3.0", "2.12.10"): check(f"make: krc {v}", run(V=v), plain)
+    for v in ("2.11.0", "2.12.0", "2.9.9", "", "dev"): check(f"make: krc {v!r} would sign with a public key", run(V=v), stop)
+    check("make: a key that was named and is not there", (run("SPICYRIFT_APK_KEY=/none.key"), run(SPICYRIFT_APK_KEY="/none.key"), run("SPICYRIFT_APK_KEY=keys/spicyrift.key")), (stop,) * 3)
+    check("make: an empty name", (run("SPICYRIFT_APK_KEY="), run(SPICYRIFT_APK_KEY="")), (stop, stop))
+    check("make: one that is there", run("SPICYRIFT_APK_KEY=" + own, V="2.11.0"), (0, [own], True, False, False))
+    check("make: krc fails: no APK is left, nor an older one", (run(NOAPK="1")[:3], os.path.exists(apk)), ((2, [], False), False))
+    os.makedirs(keys)
+    check("make: an empty keys folder", run(), plain)
+    os.symlink("/none.key", keys + "/spicyrift.key")
+    check("make: the key is a link to nothing", run(), stop)
+    os.remove(keys + "/spicyrift.key")
+    os.makedirs(keys + "/spicyrift.key")
+    check("make: or a folder", run(), stop)
+    os.rmdir(keys + "/spicyrift.key")
+    shutil.copy(own, keys + "/spicyrift.key")
+    check("make: the key is there", run(), (0, ["keys/spicyrift.key"], True, False, False))
+    if os.getuid() != 0:
+        os.chmod(keys, 0)
+        check("make: the keys folder is closed", run(), stop)
+        os.chmod(keys, 0o700)
 
 
 if __name__ == "__main__":
@@ -602,5 +663,6 @@ if __name__ == "__main__":
             windows(Player(tmp, main, "win_host.kr", "windows", (wine,)))
         which = ""
     wiring()
+    with tempfile.TemporaryDirectory(dir=os.environ.get("CHECK_TMP")) as tmp: making(tmp)
     print(f"{passed}/{passed + failed} checks passed")
     sys.exit(failed != 0)

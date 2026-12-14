@@ -6,7 +6,8 @@ APK_OUT := SpicyRift.apk
 SRCS    := $(wildcard src/*.kr)
 
 # The key that signs SpicyRift.apk. keys/ is not in the repository and must not be: who has the key can make updates
-# of the app. Losing it means that nobody can.
+# of the app. Losing it means that nobody can. Without that file krc signs with its own key of this computer; a file that is
+# named here and is not there is an error.
 SPICYRIFT_APK_KEY ?= keys/spicyrift.key
 
 .PHONY: all win fat apk clean run check install-desktop FORCE
@@ -30,10 +31,19 @@ apk: $(APK_OUT)
 
 # Always built: make cannot see that SPICYRIFT_APK_KEY names another key than the last time
 $(APK_OUT): FORCE $(SRCS) assets/icon.png
-	@if [ ! -f "$(SPICYRIFT_APK_KEY)" ]; then echo "error: no signing key $(SPICYRIFT_APK_KEY); another one: make apk SPICYRIFT_APK_KEY=<file>"; \
-		echo "  make one for your own builds with: mkdir -p keys && krc --apk-keygen=keys/spicyrift.key"; exit 1; fi
+	@key='$(SPICYRIFT_APK_KEY)'; \
+	if [ ! -f "$$key" ]; then \
+		if [ '$(origin SPICYRIFT_APK_KEY)' != file ] || [ -e "$$key" ] || [ -L "$$key" ]; then \
+			echo "error: no signing key $$key"; exit 1; fi; \
+		if { [ -e keys ] || [ -L keys ]; } && [ ! -x keys ]; then echo "error: cannot look into keys/"; exit 1; fi; \
+		v=$$($(KRC) --version | sed -n 's/^krc \([0-9][0-9.]*\).*/\1/p'); \
+		if ! printf '2.12.1\n%s\n' "$$v" | sort -C -V; then \
+			echo "error: krc $$v would sign with a key that everybody has; needs krc 2.12.1 or later"; exit 1; fi; \
+		key=; \
+	fi; \
+	rm -f $(APK_OUT); set -x; \
 	$(KRC) --emit=apk --arch=arm64 --target=android --apk-min-sdk=21 --apk-v1 \
-		--apk-key="$(SPICYRIFT_APK_KEY)" \
+		$${key:+--apk-key="$$key"} \
 		--apk-pkg=org.heniokhos.spicyrift \
 		--apk-label=SpicyRift \
 		--apk-version-code=16 \
@@ -42,7 +52,10 @@ $(APK_OUT): FORCE $(SRCS) assets/icon.png
 		--apk-media-service \
 		--apk-perm=READ_MEDIA_AUDIO \
 		--apk-perm=READ_EXTERNAL_STORAGE \
-		src/main_android_apk.kr -o $(APK_OUT)
+		src/main_android_apk.kr -o $(APK_OUT) || exit 1; \
+	{ set +x; } 2>/dev/null; \
+	if [ -z "$$key" ]; then \
+		echo "note: no keys/spicyrift.key: signed with krc's own key of this computer. This APK does not install over the published SpicyRift."; fi
 
 check:
 	KRC="$(KRC)" WINE="$(WINE)" python3 tests/run_checks.py
