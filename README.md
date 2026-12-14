@@ -68,13 +68,14 @@ make fat
 kr ./spicy_player.krbo         # Linux
 kr-win-x64.exe spicy_player.krbo  # Windows
 
-# Android APK, signed with your own key; git ignores the folder keys/
-mkdir -p keys && krc --apk-keygen=keys/spicyrift.key    # once; keep a copy, updates need the same key
-make apk                                                # SPICYRIFT_APK_KEY=<file> names another one
+# Android APK, signed with your own key
+make apk                                                # SPICYRIFT_APK_KEY=<file> names the key
 
 # Tests of the player without its window (Linux x86_64)
 make check
 ```
+
+The APK is signed with `keys/spicyrift.key`, or the file in `SPICYRIFT_APK_KEY`; git ignores the folder `keys/`. Without `keys/spicyrift.key`, `make apk` signs with krc's own key of this computer (`~/.config/kernrift/apk-signing.key`). Keep a copy of the key: updates need the same one. Your own APK does not install over the published SpicyRift.
 
 ### Automatic Whisper Lyrics Sync (Optional)
 Place HuggingFace `openai/whisper-tiny.en` (`model.safetensors` + `vocab.json`) in `models/whisper-tiny.en/`. Any `tracks/<name>.mp3` paired with a plain `tracks/<name>.txt` (no `.lrc` yet) is aligned automatically in the background and hot-reloaded on completion.
