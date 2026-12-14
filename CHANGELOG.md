@@ -10,7 +10,8 @@ All notable changes to **SpicyRift** are documented in this file.
 - **Queue:** removing a track no longer leaves another track's lyrics or path behind. A path that is too long is left out instead of being cut off, also in a folder. `×` on the last track stops it instead of starting it again.
 - **Lyrics files:** the mark that some editors put at the start of a file is not shown as a line. On Android, `.flac` and `.opus` tracks find their lyrics.
 - **Windows and the fat binary:** a track that cannot be loaded no longer plays or shows the one before it, and the queue shows how long a track is.
-- **Windows on a small screen:** where 1120×720 does not fit, the right and lower edge of the player are no longer cut off.
+- **Windows on a small screen:** the window opens completely on the screen, smaller where 1120×720 does not fit, and its right and lower edge are no longer cut off.
+- **Large screens:** a window of 3440×1440 or 4K is filled completely, on Linux and Windows.
 - **Automatic lyrics sync:** tracks that were added later are synced too. Very long lyrics no longer overflow its buffers, and a `.lrc` that was made meanwhile is not overwritten. A track that could not be synced is not tried again at every change of the queue.
 - **Android:** the window, the input queue and the activity are used under one lock, so that rotating or leaving the app no longer races with drawing. Commands from the notification and headset are not lost when several come at once.
 - **Android:** rotating no longer makes the window change its size again and again on some phones.

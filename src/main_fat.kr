@@ -896,7 +896,7 @@ fn main() {
     u64 st      = rt_mmap(512 * 1024)
     u64 mp3dec  = rt_mmap(65536)
     u64 krau    = rt_mmap(32768)
-    u64 rscr    = rt_mmap(65536)
+    u64 rscr    = rt_mmap(FB_TILE_BYTES)
     u64 xw      = rt_mmap(16384)
     u64 ui      = rt_mmap(4096)
     u64 dbus_ws = rt_mmap(16384)
@@ -961,7 +961,7 @@ fn main() {
     u64 win_w = 1120; u64 win_h = 720
     if rt_win_open(xw, disp, xauth, win_w, win_h) != 0 { rt_exit(1) }
 
-    u64 fb_bytes = 16 * 1024 * 1024
+    u64 fb_bytes = FB_MAX_BYTES
     u64 fb = rt_mmap(fb_bytes)
     if fb == 0 { rt_win_close(xw); rt_exit(1) }
 

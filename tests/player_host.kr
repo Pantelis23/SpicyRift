@@ -4,6 +4,7 @@
 //   load  unload  lyrics  time=<line>=<ms>  save  sib=<path>                          the lyrics of the current track
 //   size=<w>=<h>   the window's       move=<x> release release=<button>   after a click, which holds the button
 //   dt=<ms>   how long a step takes, for what moves       state=<field>   a field of the state (an offset)
+//   colors=<from>=<to>   whether the background changes between these columns (in row 1000)
 //   shows=<field>=<n>   whether the drawn window is another one when that field of the state (an offset) is n instead of 0
 //   key=<key code> then=<key code> click=<x>=<y> close mpris=<n> pos=<ms> ended ending step           kr_app_step, and what it asks for
 //   toggle=<0|1>   the queue, which slides there with the steps
@@ -71,7 +72,7 @@ fn h_base(u64 p) -> u64 {
 // The window, drawn into memory
 fn h_draw(u64 rt, u64 ui) -> u64 {
     u64 fb = rt_mmap(load64(ui + 0x20) * load64(ui + 0x28) * 4 + 8192) + 4096
-    store64(ui + 0x08, rt_mmap(262144)); store64(ui + 0x18, fb)
+    store64(ui + 0x08, rt_mmap(FB_TILE_BYTES)); store64(ui + 0x18, fb)
     store64(ui + 0x30, kr_font_blob(16)); store64(ui + 0x38, kr_font_blob(24)); store64(ui + 0x40, kr_font_blob(32))
     store64(ui + 0x810, rt + 0xB00)
     kr_app_render(ui)
@@ -181,6 +182,17 @@ fn main() {
             u64 i = 0
             while i < n && load32(a0 + i * 4) == load32(a1 + i * 4) { i = i + 1 }
             println(f"shows {i < n}")
+            continue
+        }
+        v = h_arg(s, "colors")
+        if v != 0 {
+            u64 x = h_num(v)
+            u64 r = h_rest(v)
+            u64 last = h_num(r)
+            u64 row = h_draw(rt, ui) + load64(ui + 0x20) * 4 * 1000
+            u64 n = 0
+            while x + 1 < last { if load32(row + x * 4) != load32(row + x * 4 + 4) { n = n + 1 } x = x + 1 }
+            println(f"colors {n > 8}")
             continue
         }
         v = h_arg(s, "scan"); if v != 0 { rt_scan_path(rt, v); continue }

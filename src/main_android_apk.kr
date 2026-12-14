@@ -1308,7 +1308,7 @@ fn spicy_apk_thread(u64 arg) -> u64 {
     sp_log("SpicyRift render thread started")
 
     u64 st     = sp_alloc_zero(512 * 1024)
-    u64 rscr   = sp_alloc_zero(262144)
+    u64 rscr   = rt_mmap(FB_TILE_BYTES)
     u64 ui     = sp_alloc_zero(4096)
     u64 xw     = sp_alloc_zero(4096)
     u64 mp3dec = sp_alloc_zero(131072)

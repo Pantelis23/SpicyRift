@@ -3,6 +3,7 @@
 //   fill=<path>=<bytes>=<how>        save_file
 //   lose=<n>   ReplaceFile fails: 1 = the old file has the other name by then (as with error 1177), 2 = nothing has happened
 //   logoff=<n> WM_ENDSESSION
+//   fit=<length>=<end>   where a window begins that should at 120, from 0 to the end
 //   due thread wait                  the auto-sync, which fails as there is no model
 
 static u64 h_lose = 0
@@ -64,6 +65,7 @@ fn main() {
             println(f"{kr_queue_count(st)} tracks")
             continue
         }
+        v = h_arg(s, "fit"); if v != 0 { u64 r = h_rest(v); println(f"fit {win_fit(120, h_num(v), 0, h_num(r))}"); continue }
         if kr_path_eq(s, "load") != 0 { rt_load_current_track(rt); println(f"{kr_queue_get_dur(st, 0)} ms"); continue }
         if kr_path_eq(s, "sync") != 0 { store64(ui + 0xA8, 1); continue }
         if kr_path_eq(s, "due") != 0 { println(f"due {sync_due(rt + 0x1000)}"); continue }

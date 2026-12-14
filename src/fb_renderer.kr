@@ -50,6 +50,13 @@ fn fb_falloff256(u64 x) -> u64 {
     return v
 }
 
+// What a player allocates: windows of up to 64 MiB of pixels (5120x2880, 7680x2160), of which only those that a window
+// has are ever touched, and one colour for every 16x16 of them (`rscr`)
+const u64 FB_MAX_BYTES  = 67108864
+const u64 FB_TILES_W    = 482
+const u64 FB_TILES_H    = 272
+const u64 FB_TILE_BYTES = 524416
+
 // ---------------------------------------------------------------------------
 // 1. Spicy-Lyrics Animated Blurred Fluid Background (6 register args!)
 //    time_energy = (time_ms << 16) | (energy_q8 & 0xFFFF)
@@ -69,8 +76,8 @@ fn kr_fb_draw_bg(u64 fb, u64 rscr, u64 w_pack, u64 h, u64 time_energy, u64 color
 
     u64 tw = (w + 15) / 16 + 1
     u64 th = (h + 15) / 16 + 1
-    if tw > 160 { tw = 160 }
-    if th > 100 { th = 100 }
+    if tw > FB_TILES_W { tw = FB_TILES_W }
+    if th > FB_TILES_H { th = FB_TILES_H }
 
     i64 t = (time_ms * 45) / 1000
     i64 p0x = 72  + fb_sar(56 * fb_sin256((t * 11) / 10), 8)

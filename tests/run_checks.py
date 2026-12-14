@@ -223,6 +223,7 @@ def sync_mode(p):
     check("the fullscreen button", [bar(*a) for a in ((320, 280), (306, 266), (307, 266), (480, 135, "queue=1"))], [[256], [0], [256], [16]])
     check("and it is drawn where it works", [shows(*a) for a in ((320, "2048=1"), (306, "2048=1"), (307, "2048=1"), (480, "2048=1", "queue=1"))], ["shows 1", "shows 0", "shows 1", "shows 0"])
     check("the title and the time end before the previous button", (shows(720, "248=1"), shows(320, "248=1")), ("shows 1", "shows 0"))
+    check("the background of a 4K window reaches its edge", [p.go("size=3840=2160", f"colors={x}={x + 600}")[-1] for x in (1000, 2600, 3200)], ["colors 1"] * 3)
     clock = lambda x: p.go(*load, "pos=1000", "size=720=720", "queue=1", f"click={x}=694", "step", "state=248")[-1]
     check("previous does not switch the time as well", (clock(119), clock(121)), ("state 1", "state 0"))
     check("the time is not previous", (bar(720, 119, "queue=1"), bar(720, 120, "queue=1"), bar(1120, 454), bar(1120, 455)), ([0], [16], [0], [16]))
@@ -463,6 +464,7 @@ def windows(p):
     win = lambda n: "Z:" + p.path(n).replace("/", "\\")
     left = lambda: [n for n in os.listdir(p.dir) if "tmp" in n]
     f, old = p.path("f"), "old\n" * 100
+    check("the window is put where it fits", p.go("fit=1136=1920", "fit=1036=1024", "fit=1000=1024", "fit=904=1024", "fit=905=1024"), ["fit 120", "fit 0", "fit 24", "fit 120", "fit 119"])
     check("saving: a new file", (p.go(f"fill={win('f')}=5=1"), p.get("f"), left()), (["write 1"], "xxxxx", []))
     p.put("f", old)
     node = os.stat(f).st_ino
@@ -570,6 +572,13 @@ def wiring():
         check(f"wiring: {n}: {t[:50]}", s[n].count(t), c)
     w = s["win32_platform.kr"]
     check("wiring: Windows: a drag goes on outside the window", re.search(r"0x0201 \{[^}]*w64_c1\(p_SetCapture, hwnd\).*0x0202 \{[^}]*w64_c1\(p_ReleaseCapture, 0\).*0x0215 \{\s*win_push_ev\(xw, 5, 1", w, re.S) is not None, True)
+    check("wiring: Windows: in this order, as a capture that is taken again ends a drag", w.index("w64_c1(p_SetCapture, hwnd)") < w.index("win_push_ev(xw, 2, 1, mx, my)"), True)
+    check("wiring: Windows: the size that the window really has", re.search(r"fn win_bind_ui\(.*?p_GetClientRect, load64\(g_active_xw\), rc\).*?store64\(ui \+ 0x20, nw\)\s*store64\(ui \+ 0x28, nh\).*?\n\}", w, re.S) is not None, True)
+    check("wiring: Windows: the window is put on the screen", [w.count(t) for t in ("w64_c4(p_SystemParametersInfoA, 0x30, 0, wa, 0)", "= at_x ", "= at_y ", "if ww > wa_r - wa_l { ww = wa_r - wa_l }", "if wh > wa_b - wa_t { wh = wa_b - wa_t }")], [1] * 5)
+    for n in ("main.kr", "main_win.kr", "main_fat.kr", "main_android_apk.kr"):
+        check(f"wiring: {n}: room for a large window", (s[n].count("= rt_mmap(FB_TILE_BYTES)"), s[n].count("u64 fb_bytes = FB_MAX_BYTES")), (1, int("android" not in n)))
+    f = dict(re.findall(r"const u64 (FB_\w+)\s*= (\d+)", s["fb_renderer.kr"]))
+    check("wiring: every tile has its room", int(f["FB_TILE_BYTES"]), int(f["FB_TILES_W"]) * int(f["FB_TILES_H"]) * 4)
     m = s["android_media_svc.kr"]
     check("wiring: Android: headset buttons before Android 8", re.search(r'"setFlags", "\(I\)V"\)\s*if m_flg != 0 \{\s*store64\(args \+ 0, 3\)\s*call_ptr\(fn_call_voi_a, env, g_ams_session, m_flg, args\)', m) is not None, True)
     check("wiring: Android: the service of this package, whatever its name is", (len(re.findall(r'cn_cls, "<init>", "\(Landroid/content/Context;Ljava/lang/String;\)V"\)\s*u64 s_svc = [^\n]*\n\s*if m_cn != 0 && s_svc != 0 \{\s*store64\(args \+ 0, clazz\)', m)), [n for n in s if "org.heniokhos.spicyrift" in s[n]]), (2, []))

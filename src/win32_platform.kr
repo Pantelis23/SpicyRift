@@ -37,6 +37,7 @@ static u64 p_CreateWindowExA   = 0
 static u64 p_ShowWindow        = 0
 static u64 p_UpdateWindow      = 0
 static u64 p_SetCapture        = 0
+static u64 p_SystemParametersInfoA = 0
 static u64 p_ReleaseCapture    = 0
 static u64 p_PeekMessageA      = 0
 static u64 p_TranslateMessage  = 0
@@ -225,6 +226,7 @@ fn win_init_apis() -> i64 {
     p_ShowWindow        = GetProcAddress(m_u32, "ShowWindow")
     p_UpdateWindow      = GetProcAddress(m_u32, "UpdateWindow")
     p_SetCapture        = GetProcAddress(m_u32, "SetCapture")
+    p_SystemParametersInfoA = GetProcAddress(m_u32, "SystemParametersInfoA")
     p_ReleaseCapture    = GetProcAddress(m_u32, "ReleaseCapture")
     p_PeekMessageA      = GetProcAddress(m_u32, "PeekMessageA")
     p_TranslateMessage  = GetProcAddress(m_u32, "TranslateMessage")
@@ -664,6 +666,19 @@ fn win_make_app_icon32() -> u64 {
     return hico
 }
 
+// Where a window of `len` begins that should begin at `x`, between lo and hi; where it does not fit, it begins at lo
+fn win_fit(i64 x, i64 len, i64 lo, i64 hi) -> i64 {
+    if x + len > hi { x = hi - len }
+    if x < lo { x = lo }
+    return x
+}
+
+fn win_i32(u64 p) -> i64 {
+    i64 v = load32(p)
+    if (v & 0x80000000) != 0 { v = v | 0xFFFFFFFF00000000 }
+    return v
+}
+
 fn win_x11_open(u64 xw, u64 _disp, u64 _xauth, u64 w, u64 h) -> i64 {
     g_active_xw = xw
     store64(xw + 0x10, 0)
@@ -707,14 +722,28 @@ fn win_x11_open(u64 xw, u64 _disp, u64 _xauth, u64 w, u64 h) -> i64 {
     if ww < w || ww > w + 64 { ww = w + 16 }
     if wh < h || wh > h + 96 { wh = h + 39 }
 
+    // All of it on the screen, and beside the taskbar (SPI_GETWORKAREA = 0x30)
+    i64 at_x = 120
+    i64 at_y = 80
+    u64[2] wa
+    wa[0] = 0; wa[1] = 0
+    if p_SystemParametersInfoA != 0 { w64_c4(p_SystemParametersInfoA, 0x30, 0, wa, 0) }
+    i64 wa_l = win_i32(wa + 0); i64 wa_t = win_i32(wa + 4); i64 wa_r = win_i32(wa + 8); i64 wa_b = win_i32(wa + 12)
+    if wa_r - wa_l >= 400 && wa_b - wa_t >= 300 {
+        if ww > wa_r - wa_l { ww = wa_r - wa_l }
+        if wh > wa_b - wa_t { wh = wa_b - wa_t }
+        at_x = win_fit(wa_l + at_x, ww, wa_l, wa_r)
+        at_y = win_fit(wa_t + at_y, wh, wa_t, wa_b)
+    }
+
     // CreateWindowExA (12 args)
     u64[12] ca
     ca[0]  = 0                       // dwExStyle
     ca[1]  = "SpicyRiftWinClass"     // lpClassName
     ca[2]  = "SpicyRift"             // lpWindowName
     ca[3]  = 0x10CF0000              // WS_OVERLAPPEDWINDOW | WS_VISIBLE
-    ca[4]  = 120                     // X
-    ca[5]  = 80                      // Y
+    ca[4]  = at_x                    // X
+    ca[5]  = at_y                    // Y
     ca[6]  = ww                      // nWidth
     ca[7]  = wh                      // nHeight
     ca[8]  = 0                       // hWndParent
