@@ -317,7 +317,7 @@ fn ui_emit_flag(u64 ui, u64 bit) {
 // ---------------------------------------------------------------------------
 // Leaving a track while its lines are timed by hand: the times are saved first, and only then it is left.
 //   ui + 0x9A8: until when the failed save is shown   ui + 0x9C0: 1 = a save failed, and the times are in memory only
-//   ui + 0x9C8: how wide the part beside the queue was when a drag began
+//   ui + 0x9C8: how wide the part beside the queue was when a drag began (of the position: will be when the queue is still)
 //   ui + 0x9B0: what waits for the save (a UI_* number)   ui + 0x9B8: its slot
 // ---------------------------------------------------------------------------
 const u64 UI_NEXT   = 1
@@ -384,7 +384,17 @@ fn ui_vol_fits(i64 main_w) -> u64 {
     return 0
 }
 
-// 1 = the fullscreen button is clear of "next": a window without the queue always has it
+// Where the title and the time end, and "previous" may begin
+fn ui_title_end(i64 main_w) -> i64 {
+    i64 cx = main_w / 2
+    i64 e = cx - 115
+    if e < 120 { e = 120 }
+    if e > cx - 82 { e = cx - 82 }
+    if e < 0 { e = 0 }
+    return e
+}
+
+// 1 = the fullscreen button is clear of "next": from 307 px on
 fn ui_full_fits(i64 main_w) -> u64 {
     if main_w - 48 > main_w / 2 + 105 { return 1 }
     return 0
@@ -556,7 +566,7 @@ fn kr_app_step(u64 ui) {
             i64 bar_y = wh - 92
             i64 q_w = (310 * load64(ui + 0xA0)) >> 16
             i64 main_w = ww - q_w
-            store64(ui + 0x9C8, main_w)
+            store64(ui + 0xF0, 0) // a drag whose end never came is over
 
             // Top-right queue pill & lyrics/visualizer toggle pill
             if mx >= main_w - 114 && mx <= main_w - 16 && my >= 14 && my <= 46 {
@@ -569,20 +579,21 @@ fn kr_app_step(u64 ui) {
             i64 pb_w = main_w - 80
             if pb_w > 0 && mx >= 40 && mx <= 40 + pb_w && my >= bar_y + 4 && my <= bar_y + 32 {
                 store64(ui + 0xF0, 1)
+                store64(ui + 0x9C8, ww - 310 * load64(ui + 0x98)) // not main_w: the queue may still be sliding
                 u64 dur = load64(ui + 0x50)
                 u64 tgt = ((mx - 40) * dur) / pb_w
                 store64(ui + 0xE0, tgt); ui_emit_flag(ui, 32)
             }
 
             // Time readout click -> toggle Total vs Remaining time ("M:SS / M:SS" <-> "M:SS / -M:SS")
-            if mx >= 36 && mx <= 200 && mx < main_w / 2 - 105 && my >= bar_y + 64 && my <= bar_y + 88 {
+            if mx >= 36 && mx <= 200 && mx < ui_title_end(main_w) && my >= bar_y + 64 && my <= bar_y + 88 {
                 store64(ui + 0xF8, 1 - load64(ui + 0xF8))
             }
 
             // Bottom transport buttons + centered volume slider
             if my >= bar_y + 36 && my <= bar_y + 84 {
                 i64 cx = main_w / 2
-                if mx >= cx - 105 && mx <= cx - 45 {
+                if mx >= cx - 105 && mx >= ui_title_end(main_w) && mx <= cx - 45 {
                     ui_go(ui, UI_PREV, 0)
                 } else if mx >= cx - 30 && mx <= cx + 30 {
                     ui_emit_flag(ui, 4)
@@ -590,6 +601,7 @@ fn kr_app_step(u64 ui) {
                     ui_go(ui, UI_NEXT, 0)
                 } else if ui_vol_fits(main_w) != 0 && mx >= main_w - 236 && mx <= main_w - 118 {
                     store64(ui + 0xF0, 2)
+                    store64(ui + 0x9C8, main_w)
                     i64 vx = mx - (main_w - 232)
                     if vx < 0 { vx = 0 }
                     if vx > 110 { vx = 110 }
@@ -675,7 +687,9 @@ fn kr_app_step(u64 ui) {
                 i64 ww = load64(ui + 0x20)
                 i64 q_w = (310 * load64(ui + 0xA0)) >> 16
                 i64 main_w = ww - q_w
-                if main_w != load64(ui + 0x9C8) {
+                i64 held = main_w
+                if dm == 1 { held = ww - 310 * load64(ui + 0x98) }
+                if held != load64(ui + 0x9C8) {
                     // The slider moved away under the pointer (the queue opened, or the window changed): the drag ends
                     if dm == 2 { ui_emit_flag(ui, 1024) }
                     store64(ui + 0xF0, 0)
@@ -1131,11 +1145,7 @@ fn kr_app_render(u64 ui) {
 
     // Left: track title & time (clipped before centered transport cluster!)
     i64 cx = main_w / 2
-    i64 title_clip = cx - 115
-    if title_clip < 120 { title_clip = 120 }
-    if title_clip > cx - 82 { title_clip = cx - 82 } // not over "previous"
-    if title_clip < 0 { title_clip = 0 }
-    ui_set_clip(ui, title_clip, wh)
+    ui_set_clip(ui, ui_title_end(main_w), wh)
     if kr_queue_count(st) > 0 {
         u64 tid = kr_queue_slot_track(st, kr_queue_cur_slot(st))
         ui_text(ui, font24, 40, bar_y + 58, (256 << 32) | (245 << 24) | 0xFFFFFF, kr_queue_title(st, tid))

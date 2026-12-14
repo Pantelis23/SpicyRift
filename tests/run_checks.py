@@ -224,7 +224,8 @@ def sync_mode(p):
     check("and it is drawn where it works", [shows(*a) for a in ((320, "2048=1"), (306, "2048=1"), (307, "2048=1"), (480, "2048=1", "queue=1"))], ["shows 1", "shows 0", "shows 1", "shows 0"])
     check("the title and the time end before the previous button", (shows(720, "248=1"), shows(320, "248=1")), ("shows 1", "shows 0"))
     clock = lambda x: p.go(*load, "pos=1000", "size=720=720", "queue=1", f"click={x}=694", "step", "state=248")[-1]
-    check("previous does not switch the time as well", (clock(90), clock(102)), ("state 1", "state 0"))
+    check("previous does not switch the time as well", (clock(119), clock(121)), ("state 1", "state 0"))
+    check("the time is not previous", (bar(720, 119, "queue=1"), bar(720, 120, "queue=1"), bar(1120, 454), bar(1120, 455)), ([0], [16], [0], [16]))
     drag = lambda *a: p.go(*load, *a, "step", "state=232", "state=240")[1:]
     for w in (720, 1120):                                                  # 90 of 100: the queue opens, and the pointer is far right of the slider
         x = w - 232 + 99
@@ -233,6 +234,9 @@ def sync_mode(p):
     check("a drag of the volume", drag("size=720=720", "click=587=688", "step", "move=543", "step", "release"),
           ["flags 1088 sync 0 line 0 slot 0", "flags 64 sync 0 line 0 slot 0", "flags 1024 sync 0 line 0 slot 0", "state 50", "state 0"])
     check("a drag of the position ends too", p.go(*load, "size=1120=720", "click=1000=644", "step", "queue=1", "move=1001", "step", "state=240")[-2:], ["flags 0 sync 0 line 0 slot 0", "state 0"])
+    for q in (1, 0):
+        check(f"a drag of the position while the queue slides to {q}", p.go(*load, "dur=0=100000", "dt=16", "size=1120=720", f"queue={1 - q}", f"toggle={q}", *["step"] * 5, "click=300=644", "step", "move=400", "step", "state=240")[-2:], ["flags 32 sync 0 line 0 slot 0", "state 1"])
+    check("a drag without an end is over at the next press", p.go(*load, "size=1120=720", "click=987=688", "step", "click=300=300", "step", "move=990", "step", "state=240")[-2:], ["flags 0 sync 0 line 0 slot 0", "state 0"])
     def again(*names):
         p.reset()
         for n in names: p.put(n + ".mp3", mp3()); p.put(n + ".lrc", f"[00:01.00]{n}1\n[00:02.00]{n}2\n")
