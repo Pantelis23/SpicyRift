@@ -376,6 +376,12 @@ fn ui_timing(u64 ui) -> u64 {
 // ---------------------------------------------------------------------------
 // 1. Input, Events, MPRIS, & Animation Step (Pure KernRift)
 // ---------------------------------------------------------------------------
+// 1 = there is room for the volume slider beside the transport buttons. A phone held upright has none when the queue is open.
+fn ui_vol_fits(i64 main_w) -> u64 {
+    if main_w - 236 > main_w / 2 + 105 { return 1 }
+    return 0
+}
+
 @export
 fn kr_app_step(u64 ui) {
     u64 st = load64(ui + 0x00)
@@ -573,7 +579,7 @@ fn kr_app_step(u64 ui) {
                     ui_emit_flag(ui, 4)
                 } else if mx >= cx + 45 && mx <= cx + 105 {
                     ui_go(ui, UI_NEXT, 0)
-                } else if mx >= main_w - 236 && mx <= main_w - 118 {
+                } else if ui_vol_fits(main_w) != 0 && mx >= main_w - 236 && mx <= main_w - 118 {
                     store64(ui + 0xF0, 2)
                     i64 vx = mx - (main_w - 232)
                     if vx < 0 { vx = 0 }
@@ -1145,19 +1151,21 @@ fn kr_app_render(u64 ui) {
     ui_draw_next_icon(ui, cx + 68, bar_y + 57, 0xE6E6FF)
 
     // Right: sleek vertically-centered Volume slider (110 px) + XX% + Fullscreen button
-    u64 vol = load64(ui + 0x60)
-    if vol > 100 { vol = 100 }
-    i64 vol_x = main_w - 232
-    i64 vol_w = 110
-    i64 vol_fill = (vol * vol_w) / 100
-    ui_rrect_a(ui, vol_x, bar_y + 55, vol_w, 4, 2, (46 << 24) | 0xFFFFFF)
-    if vol_fill > 0 {
-        ui_rrect_a(ui, vol_x, bar_y + 55, vol_fill, 4, 2, (235 << 24) | 0xD8B8FF)
+    if ui_vol_fits(main_w) != 0 {
+        u64 vol = load64(ui + 0x60)
+        if vol > 100 { vol = 100 }
+        i64 vol_x = main_w - 232
+        i64 vol_w = 110
+        i64 vol_fill = (vol * vol_w) / 100
+        ui_rrect_a(ui, vol_x, bar_y + 55, vol_w, 4, 2, (46 << 24) | 0xFFFFFF)
+        if vol_fill > 0 {
+            ui_rrect_a(ui, vol_x, bar_y + 55, vol_fill, 4, 2, (235 << 24) | 0xD8B8FF)
+        }
+        ui_rrect_a(ui, vol_x + vol_fill - 5, bar_y + 52, 10, 10, 5, (255 << 24) | 0xFFFFFF)
+        u64 vp = ui_put_u64(sbuf, 0, vol)
+        ui_put_str(sbuf, vp, "%", 4)
+        ui_text(ui, font16, vol_x + vol_w + 10, bar_y + 62, (256 << 32) | (205 << 24) | 0xDCD6F2, sbuf)
     }
-    ui_rrect_a(ui, vol_x + vol_fill - 5, bar_y + 52, 10, 10, 5, (255 << 24) | 0xFFFFFF)
-    u64 vp = ui_put_u64(sbuf, 0, vol)
-    ui_put_str(sbuf, vp, "%", 4)
-    ui_text(ui, font16, vol_x + vol_w + 10, bar_y + 62, (256 << 32) | (205 << 24) | 0xDCD6F2, sbuf)
     ui_draw_fullscreen_icon(ui, main_w - 40, bar_y + 57, load64(ui + 0x800))
 
     // 6. Retractable Queue Drawer

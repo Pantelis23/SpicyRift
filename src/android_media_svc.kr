@@ -578,6 +578,14 @@ fn ams_update_media_session(u64 env, u64 service, u64 svc_cls) {
                     }
                 }
 
+                // setFlags(FLAG_HANDLES_MEDIA_BUTTONS | FLAG_HANDLES_TRANSPORT_CONTROLS): always on since Android 8; before it, a
+                // session that does not ask gets no headset or Bluetooth buttons
+                u64 m_flg = call_ptr(fn_get_mid, env, ms_cls, "setFlags", "(I)V")
+                if m_flg != 0 {
+                    store64(args + 0, 3)
+                    call_ptr(fn_call_voi_a, env, g_ams_session, m_flg, args)
+                }
+
                 // setActive(true)
                 u64 m_act = call_ptr(fn_get_mid, env, ms_cls, "setActive", "(Z)V")
                 if m_act != 0 {
@@ -1101,11 +1109,10 @@ fn ams_sync_notification(u64 vm, u64 clazz, u64 title_cstr, u64 path_cstr, u64 i
         u64 intent = 0
         if m_i0 != 0 { intent = call_ptr(fn_new_obj_a, env, intent_cls, m_i0, 0) }
         if intent != 0 {
-            u64 m_cn = call_ptr(fn_get_mid, env, cn_cls, "<init>", "(Ljava/lang/String;Ljava/lang/String;)V")
-            u64 s_pkg = call_ptr(fn_new_str, env, "org.heniokhos.spicyrift")
+            u64 m_cn = call_ptr(fn_get_mid, env, cn_cls, "<init>", "(Landroid/content/Context;Ljava/lang/String;)V")
             u64 s_svc = call_ptr(fn_new_str, env, "org.heniokhos.KrMediaService")
-            if m_cn != 0 && s_pkg != 0 && s_svc != 0 {
-                store64(args + 0, s_pkg)
+            if m_cn != 0 && s_svc != 0 {
+                store64(args + 0, clazz)
                 store64(args + 8, s_svc)
                 u64 cn = call_ptr(fn_new_obj_a, env, cn_cls, m_cn, args)
                 u64 m_sc = call_ptr(fn_get_mid, env, intent_cls, "setComponent", "(Landroid/content/ComponentName;)Landroid/content/Intent;")
@@ -1198,11 +1205,10 @@ fn ams_stop_service(u64 vm, u64 clazz) {
         u64 intent = 0
         if m_i0 != 0 { intent = call_ptr(fn_new_obj_a, env, intent_cls, m_i0, 0) }
         if intent != 0 {
-            u64 m_cn = call_ptr(fn_get_mid, env, cn_cls, "<init>", "(Ljava/lang/String;Ljava/lang/String;)V")
-            u64 s_pkg = call_ptr(fn_new_str, env, "org.heniokhos.spicyrift")
+            u64 m_cn = call_ptr(fn_get_mid, env, cn_cls, "<init>", "(Landroid/content/Context;Ljava/lang/String;)V")
             u64 s_svc = call_ptr(fn_new_str, env, "org.heniokhos.KrMediaService")
-            if m_cn != 0 && s_pkg != 0 && s_svc != 0 {
-                store64(args + 0, s_pkg)
+            if m_cn != 0 && s_svc != 0 {
+                store64(args + 0, clazz)
                 store64(args + 8, s_svc)
                 u64 cn = call_ptr(fn_new_obj_a, env, cn_cls, m_cn, args)
                 u64 m_sc = call_ptr(fn_get_mid, env, intent_cls, "setComponent", "(Landroid/content/ComponentName;)Landroid/content/Intent;")

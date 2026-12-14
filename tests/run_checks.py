@@ -212,6 +212,10 @@ def sync_mode(p):
     check("sync: the last line ends it", (r[-2:], p.get("s.lrc")), (["flags 128 sync 0 line 2 slot 0", "save 1"], "[00:00.10]a\n[00:01.90]b\n"))
     r = p.go(*load, L, "step", "pos=1000", ENTER, "step", "ended", "step", "save", "ended", "step")
     check("sync: the song ends first", (r[3:], p.get("s.lrc")), (["flags 128 sync 0 line 1 slot 0", "save 1", "flags 16 sync 0 line 1 slot 1"], "[00:01.00]a\n[00:01.90]b\n"))
+    # the volume slider, and not beside the next button where both do not fit (a phone held upright, with the queue open)
+    flags = lambda *a: [int(l.split()[1]) for l in p.go(*load, *a) if l.startswith("flags")]
+    check("the volume slider", (flags("size=720=720", "click=540=688", "step"), flags("size=682=720", "click=447=688", "step"), flags("size=683=720", "click=448=688", "step")), ([1088], [0], [1088]))
+    check("no room for it", (flags("size=720=720", "queue=1", "click=243=688", "step"), flags("size=720=720", "queue=1", "click=273=688", "step")), ([0], [16]))
     def again(*names):
         p.reset()
         for n in names: p.put(n + ".mp3", mp3()); p.put(n + ".lrc", f"[00:01.00]{n}1\n[00:02.00]{n}2\n")
