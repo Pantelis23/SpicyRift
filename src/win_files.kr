@@ -24,6 +24,7 @@ fn wf_open(u64 path, u64 flags, u64 _mode) -> i64 {
     u64 access = 0x80000000                               // GENERIC_READ
     if (flags & 3) == 1 { access = 0x40000000 }
     if (flags & 3) == 2 { access = 0xC0000000 }
+    if (flags & 0x80) != 0 && rt_strlen(path) > 255 { return 0 - 1 }     // wf_rename puts 4 letters behind it, and 259 fit
     u64 how = 3                                           // OPEN_EXISTING
     if (flags & 0x40) != 0 { how = 2; if (flags & 0x80) != 0 { how = 1 } }     // CREATE_ALWAYS, CREATE_NEW
     return wf_handle(path, access, 1, how)

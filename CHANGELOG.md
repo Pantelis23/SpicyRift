@@ -12,6 +12,7 @@ All notable changes to **SpicyRift** are documented in this file.
 - **Windows and the fat binary:** a track that cannot be loaded no longer plays or shows the one before it, and the queue shows how long a track is.
 - **Automatic lyrics sync:** tracks that were added later are synced too. Very long lyrics no longer overflow its buffers, and a `.lrc` that was made meanwhile is not overwritten. A track that could not be synced is not tried again at every change of the queue.
 - **Android:** the window, the input queue and the activity are used under one lock, so that rotating or leaving the app no longer races with drawing. Commands from the notification and headset are not lost when several come at once.
+- **Linux sound:** a sound server that ends the connection or does not answer no longer freezes the window or uses up all open files, after which nothing could be saved.
 
 ### Changed
 - **APK signing:** the APK is signed with your own key, `keys/spicyrift.key` or `SPICYRIFT_APK_KEY`, instead of one that everybody can read. **Android does not install it over version 0.2.1 or older: uninstall that one first.**

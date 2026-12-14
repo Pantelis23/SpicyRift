@@ -4,7 +4,7 @@
     make check                       needs krc, and runs on Linux x86_64
     make check WINE=wine             the Windows code as well
 """
-import os, re, shutil, subprocess, sys, tempfile, time
+import os, re, shutil, socket, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -35,7 +35,9 @@ def build(tmp, main, host, target):
         open(p, "w").write(text.replace(old, new))
     sub(main, "\nfn main() {", "\nfn player_main() {")
     sub("app_ui.kr", "u64 et = kr_x11_poll_event(xw, ev)", "u64 et = h_poll(xw, ev)")
-    if target == "linux": sub(main, '"/usr/bin/kdialog"', '"./kdialog"')
+    if target == "linux":
+        sub(main, '"/usr/bin/kdialog"', '"./kdialog"')
+        sub("linux_files.kr", "t < end && t < 600", "t < end && t < 70")  # 7 seconds and not a minute
     else: sub("win_files.kr", 'wf_call("ReplaceFileA", a, 6)', "h_replace(a)")
     code = open(os.path.join(src, main)).read() + "\n" + open(os.path.join(HERE, host)).read()
     if "static u64 cli_argc" not in code: code += "\nstatic u64 cli_argc = 0\nstatic u64 cli_argv = 0\n"
@@ -388,6 +390,10 @@ def the_end(p):
     check("end: a player that hangs is ended all the same", (p.go("hold", "hang=15"), 2 < time.time() - start < 6), ([143], True))
     k = p.put("kdialog", f"#!{sys.executable} -I\nprint(next(l for l in open('/proc/self/status') if 'SigBlk' in l) + 'a.mp3')\n"); os.chmod(k, 0o755)   # sh unblocks them itself
     check("end: the dialog does not keep signals back", p.go("hold", "dialog"), ["dialog 1 0", "SigBlk:\t" + "0" * 16, "a.mp3"])
+    start = time.time()
+    check("end: one that hangs after a file was saved", (p.go("hold", f"fill={p.path('n')}=5", "hang=15"), time.time() - start < 6), ([143, "write 1"], True))
+    start = time.time()
+    check("end: and one that does not finish saving", (p.go("hold", "stuck", "hang=15"), 5 < time.time() - start < 9), ([143], True))
     for what in ("seen", "during"): check(f"end: there is time to save ({what})", p.go("hold", what + "=15"), ["saved"])
     p.put("kdialog", "#!/bin/sh\ngrep SigIgn /proc/self/status\n")
     r = p.go("pipe", "dialog")
@@ -396,13 +402,33 @@ def the_end(p):
     start = time.time()
     check("end: a signal closes a dialog that has answered", (p.go("hold", "dialog"), time.time() - start < 3), (["dialog 0 1", ""], True))
     p.put("kdialog", "#!/bin/sh\nhead -c 200000 /dev/zero | tr '\\0' x\n")
-    check("end: an answer that is too long", [len(x) for x in p.go("dialog")], [len("dialog 1 0"), 249])
+    check("end: an answer that is too long", [len(str(x)) for x in p.go("dialog")], [len("dialog 1 0"), 249])
     p.put("kdialog", "#!/bin/sh\nkill -TERM $PPID\nexec sleep 20\n")
     start = time.time()
     check("end: a signal closes the dialog", (p.go("hold", "dialog"), time.time() - start < 3), (["dialog 0 1", ""], True))
     p.reset()
     r = subprocess.run(["nohup", p.exe, "hold", "signal=1"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
     check("end: one that is ignored stays so", r.stdout.split("\n")[0], "signal 0 0")
+
+
+def sound(p):
+    """A sound server that takes the connection, and then ends it or says nothing."""
+    path = p.path("s.sock")
+    for what, want in (("ends it", 0), ("says nothing", 5)):
+        srv = socket.socket(socket.AF_UNIX); srv.bind(path); srv.listen(64)
+        kept, stop = [], threading.Event()
+        def serve():
+            while not stop.is_set():
+                try: c = srv.accept()[0]
+                except OSError: return
+                if want: kept.append(c)
+                else: c.close()
+        threading.Thread(target=serve, daemon=True).start()
+        start = time.time()
+        check(f"sound: a server that {what}", (p.go("pipe", "sound=" + path), want <= time.time() - start < want + 4), (["pipe 1", "111 0 left open"], True))
+        p.put("a.mp3", mp3(60))
+        check(f"sound: the window and the track go on with a server that {what}", p.go("pipe", f"scan={p.path('a.mp3')}", "load", "play=" + path), ["pipe 1", "playing 1 frames 1", "free 1", "plays on 1"])
+        stop.set(); srv.shutdown(socket.SHUT_RDWR); srv.close(); p.reset()
 
 
 def windows(p):
@@ -427,6 +453,9 @@ def windows(p):
     check("saving: a new file in a folder with a long name", (p.go(f"fill={win(deep)}\\n.lrc=5=1"), p.get(deep + "/n.lrc"), os.listdir(p.path(deep))), (["write 1"], "xxxxx", ["n.lrc"]))
     node = os.stat(p.path(deep + "/n.lrc")).st_ino
     check("saving: and over it, with a new file", (p.go(f"fill={win(deep)}\\n.lrc=6=1"), p.get(deep + "/n.lrc"), os.listdir(p.path(deep)), os.stat(p.path(deep + "/n.lrc")).st_ino != node), (["write 1"], "xxxxxx", ["n.lrc"], True))
+    name = "g" * (240 - len(win("")))                                      # .spicyrift-36-1.tmp fits, and with .old it does not
+    p.put(name + "/n.lrc", old)
+    check("saving: no copy of the old file stays in a folder with a long name", (p.go(f"fill={win(name)}\\n.lrc=6=1"), p.get(name + "/n.lrc"), os.listdir(p.path(name))), (["write 1"], "xxxxxx", ["n.lrc"]))
     mine = [f"~{i}.tmp{e}" for i in range(1, 10) for e in ("", ".old", ".ol0") if i < 4 or e]      # ~4.tmp is free, and ~4.tmp.old is not
     for n in mine: p.put(deep + "/" + n, n)
     check("saving: names that are taken there stay", (p.go(f"fill={win(deep)}\\n.lrc=7=1", f"fill={win(deep)}\\m.lrc=5=1"), p.get(deep + "/n.lrc"), p.get(deep + "/m.lrc"), sorted(os.listdir(p.path(deep))), [p.get(deep + "/" + n) for n in mine]), (["write 1", "write 1"], "xxxxxxx", "xxxxx", sorted(mine + ["n.lrc", "m.lrc"]), mine))
@@ -520,7 +549,7 @@ if __name__ == "__main__":
         for main in ("main.kr", "main_fat.kr"):
             which = main + ": "
             p = Player(tmp, main)
-            for part in (queue, lyrics, sync_mode, saving, the_end, auto_sync): part(p)
+            for part in (queue, lyrics, sync_mode, saving, the_end, sound, auto_sync): part(p)
         wine = os.environ.get("WINE")
         if not wine: print("not checked: the Windows code (WINE=wine runs it)")
         for main in ("main_win.kr", "main_fat.kr") if wine else ():
