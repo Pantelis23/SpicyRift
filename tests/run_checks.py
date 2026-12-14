@@ -574,7 +574,7 @@ def wiring():
     check("wiring: Windows: a drag goes on outside the window", re.search(r"0x0201 \{[^}]*w64_c1\(p_SetCapture, hwnd\).*0x0202 \{[^}]*w64_c1\(p_ReleaseCapture, 0\).*0x0215 \{\s*win_push_ev\(xw, 5, 1", w, re.S) is not None, True)
     check("wiring: Windows: in this order, as a capture that is taken again ends a drag", w.index("w64_c1(p_SetCapture, hwnd)") < w.index("win_push_ev(xw, 2, 1, mx, my)"), True)
     check("wiring: Windows: the size that the window really has", re.search(r"fn win_bind_ui\(.*?p_GetClientRect, load64\(g_active_xw\), rc\).*?store64\(ui \+ 0x20, nw\)\s*store64\(ui \+ 0x28, nh\).*?\n\}", w, re.S) is not None, True)
-    check("wiring: Windows: the window is put on the screen", [w.count(t) for t in ("w64_c4(p_SystemParametersInfoA, 0x30, 0, wa, 0)", "= at_x ", "= at_y ", "if ww > wa_r - wa_l { ww = wa_r - wa_l }", "if wh > wa_b - wa_t { wh = wa_b - wa_t }")], [1] * 5)
+    check("wiring: Windows: the window is put on the screen", [w.count(t) for t in ("w64_c4(p_SystemParametersInfoA, 0x30, 0, wa, 0)", "= at_x ", "= at_y ", "if ww > wa_r - wa_l { ww = wa_r - wa_l }", "if wh > wa_b - wa_t { wh = wa_b - wa_t }", "at_x = win_fit(wa_l + at_x, ww, wa_l, wa_r)", "at_y = win_fit(wa_t + at_y, wh, wa_t, wa_b)")], [1] * 7)
     for n in ("main.kr", "main_win.kr", "main_fat.kr", "main_android_apk.kr"):
         check(f"wiring: {n}: room for a large window", (s[n].count("= rt_mmap(FB_TILE_BYTES)"), s[n].count("u64 fb_bytes = FB_MAX_BYTES")), (1, int("android" not in n)))
     f = dict(re.findall(r"const u64 (FB_\w+)\s*= (\d+)", s["fb_renderer.kr"]))
