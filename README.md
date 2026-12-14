@@ -11,11 +11,12 @@
 
 ---
 
-**SpicyRift** is a vertically sovereign desktop audio player inspired by Spicy Lyrics, written entirely in [KernRift](https://github.com/Heniokhos-Systems/KernRift) (`krc 2.11.0`). From a single codebase it compiles natively into:
+**SpicyRift** is a vertically sovereign audio player for desktops and Android phones inspired by Spicy Lyrics, written entirely in [KernRift](https://github.com/Heniokhos-Systems/KernRift) (`krc 2.12.1`). From a single codebase it compiles natively into:
 
-- **Linux x86_64 static ELF** (`spicy_player`, **`287 KiB`**, `55 ms` build, `ldd` → `not a dynamic executable`)
-- **Windows x86_64 PE32+** (`spicy_player.exe`, **`281 KiB`**, `54 ms` build, zero MSVC/MinGW/external linker)
-- **Universal fat binary** (`spicy_player.krbo`, **`383 KiB`**, `120 ms` build — single file containing both Linux and Windows slices, runnable via `kr`)
+- **Linux x86_64 static ELF** (`spicy_player`, **`280 KiB`**, `55 ms` build, `ldd` → `not a dynamic executable`)
+- **Windows x86_64 PE32+** (`spicy_player.exe`, **`274 KiB`**, `54 ms` build, zero MSVC/MinGW/external linker)
+- **Universal fat binary** (`spicy_player.krbo`, **`390 KiB`**, `120 ms` build — single file containing both Linux and Windows slices, runnable via `kr`)
+- **Android ARM64 app** (`SpicyRift.apk`, Android 5.1 and later, written without Java)
 
 ## Features
 
@@ -48,7 +49,7 @@ The earlier C + OpenGL + shared-library prototype is preserved in [`backup_optio
 
 ## Build & Run
 
-Requires `krc 2.11.0` (with `LoadLibraryA`/`GetProcAddress` PE IAT support on `main` for Windows/fat builds).
+Requires `krc 2.12.1`.
 
 ```bash
 # Linux x86_64 static ELF
@@ -67,7 +68,7 @@ make fat
 kr ./spicy_player.krbo         # Linux
 kr-win-x64.exe spicy_player.krbo  # Windows
 
-# Android APK (needs krc 2.12.1), signed with your own key; git ignores the folder keys/
+# Android APK, signed with your own key; git ignores the folder keys/
 mkdir -p keys && krc --apk-keygen=keys/spicyrift.key    # once; keep a copy, updates need the same key
 make apk                                                # SPICYRIFT_APK_KEY=<file> names another one
 
@@ -99,6 +100,8 @@ Place HuggingFace `openai/whisper-tiny.en` (`model.safetensors` + `vocab.json`) 
 ---
 
 ## Benchmarks
+
+Measured with the first release, v0.1.0 (`krc 2.11.0`). The files of later versions have other sizes.
 
 ### Test Systems
 

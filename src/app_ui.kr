@@ -317,6 +317,7 @@ fn ui_emit_flag(u64 ui, u64 bit) {
 // ---------------------------------------------------------------------------
 // Leaving a track while its lines are timed by hand: the times are saved first, and only then it is left.
 //   ui + 0x9A8: until when the failed save is shown   ui + 0x9C0: 1 = a save failed, and the times are in memory only
+//   ui + 0x9C8: how wide the part beside the queue was when a drag began
 //   ui + 0x9B0: what waits for the save (a UI_* number)   ui + 0x9B8: its slot
 // ---------------------------------------------------------------------------
 const u64 UI_NEXT   = 1
@@ -376,9 +377,16 @@ fn ui_timing(u64 ui) -> u64 {
 // ---------------------------------------------------------------------------
 // 1. Input, Events, MPRIS, & Animation Step (Pure KernRift)
 // ---------------------------------------------------------------------------
-// 1 = there is room for the volume slider beside the transport buttons. A phone held upright has none when the queue is open.
+// 1 = there is room for the volume slider beside the transport buttons: not below 683 px, as on a phone held upright with
+// the queue open
 fn ui_vol_fits(i64 main_w) -> u64 {
     if main_w - 236 > main_w / 2 + 105 { return 1 }
+    return 0
+}
+
+// 1 = the fullscreen button is clear of "next": a window without the queue always has it
+fn ui_full_fits(i64 main_w) -> u64 {
+    if main_w - 48 > main_w / 2 + 105 { return 1 }
     return 0
 }
 
@@ -548,6 +556,7 @@ fn kr_app_step(u64 ui) {
             i64 bar_y = wh - 92
             i64 q_w = (310 * load64(ui + 0xA0)) >> 16
             i64 main_w = ww - q_w
+            store64(ui + 0x9C8, main_w)
 
             // Top-right queue pill & lyrics/visualizer toggle pill
             if mx >= main_w - 114 && mx <= main_w - 16 && my >= 14 && my <= 46 {
@@ -566,7 +575,7 @@ fn kr_app_step(u64 ui) {
             }
 
             // Time readout click -> toggle Total vs Remaining time ("M:SS / M:SS" <-> "M:SS / -M:SS")
-            if mx >= 36 && mx <= 200 && my >= bar_y + 64 && my <= bar_y + 88 {
+            if mx >= 36 && mx <= 200 && mx < main_w / 2 - 105 && my >= bar_y + 64 && my <= bar_y + 88 {
                 store64(ui + 0xF8, 1 - load64(ui + 0xF8))
             }
 
@@ -586,7 +595,7 @@ fn kr_app_step(u64 ui) {
                     if vx > 110 { vx = 110 }
                     u64 nv = (vx * 100) / 110
                     store64(ui + 0xE8, nv); ui_emit_flag(ui, 64 | 1024)
-                } else if mx >= main_w - 60 && mx <= main_w - 20 {
+                } else if ui_full_fits(main_w) != 0 && mx >= main_w - 60 && mx <= main_w - 20 {
                     store64(ui + 0x800, 1 - load64(ui + 0x800))
                     ui_emit_flag(ui, 256)
                 }
@@ -666,7 +675,11 @@ fn kr_app_step(u64 ui) {
                 i64 ww = load64(ui + 0x20)
                 i64 q_w = (310 * load64(ui + 0xA0)) >> 16
                 i64 main_w = ww - q_w
-                if dm == 1 {
+                if main_w != load64(ui + 0x9C8) {
+                    // The slider moved away under the pointer (the queue opened, or the window changed): the drag ends
+                    if dm == 2 { ui_emit_flag(ui, 1024) }
+                    store64(ui + 0xF0, 0)
+                } else if dm == 1 {
                     i64 pb_w = main_w - 80
                     if pb_w > 0 {
                         i64 px = mx - 40
@@ -1120,6 +1133,8 @@ fn kr_app_render(u64 ui) {
     i64 cx = main_w / 2
     i64 title_clip = cx - 115
     if title_clip < 120 { title_clip = 120 }
+    if title_clip > cx - 82 { title_clip = cx - 82 } // not over "previous"
+    if title_clip < 0 { title_clip = 0 }
     ui_set_clip(ui, title_clip, wh)
     if kr_queue_count(st) > 0 {
         u64 tid = kr_queue_slot_track(st, kr_queue_cur_slot(st))
@@ -1166,7 +1181,7 @@ fn kr_app_render(u64 ui) {
         ui_put_str(sbuf, vp, "%", 4)
         ui_text(ui, font16, vol_x + vol_w + 10, bar_y + 62, (256 << 32) | (205 << 24) | 0xDCD6F2, sbuf)
     }
-    ui_draw_fullscreen_icon(ui, main_w - 40, bar_y + 57, load64(ui + 0x800))
+    if ui_full_fits(main_w) != 0 { ui_draw_fullscreen_icon(ui, main_w - 40, bar_y + 57, load64(ui + 0x800)) }
 
     // 6. Retractable Queue Drawer
     if qa_fp > 655 {

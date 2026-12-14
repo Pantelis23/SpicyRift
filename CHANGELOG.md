@@ -14,7 +14,8 @@ All notable changes to **SpicyRift** are documented in this file.
 - **Android:** the window, the input queue and the activity are used under one lock, so that rotating or leaving the app no longer races with drawing. Commands from the notification and headset are not lost when several come at once.
 - **Android:** rotating no longer makes the window change its size again and again on some phones.
 - **Android:** a copy that you build under another package name has its own notification and no longer asks for the service of the installed SpicyRift.
-- **Volume slider:** it is not drawn over the play and next buttons any more in a narrow window with the queue open, such as on a phone held upright. It is hidden there.
+- **Volume slider:** it is not drawn over the play and next buttons any more where the window is narrow, such as on a phone held upright with the queue open. It is hidden when there are fewer than 683 pixels beside the queue.
+- **Narrow windows:** the title, the time and the fullscreen button no longer overlap the previous and next buttons. Opening the queue or changing the window while a slider is held ends the drag, instead of jumping to its end.
 - **Linux sound:** a sound server that ends the connection or does not answer no longer freezes the window or uses up all open files, after which nothing could be saved.
 
 ### Changed
@@ -25,7 +26,7 @@ All notable changes to **SpicyRift** are documented in this file.
 - **Android 5.1 to 7.1:** the app starts there and has sound, through `AudioTrack`, and headset and Bluetooth buttons work. The APK also has the v1 signature that those versions want.
 - `make check` runs the player without its window and checks the queue, the lyrics, saving and the automatic sync.
 
-## [0.3.0] - 2026-12-05
+## [0.3.0] - 2026-12-04
 
 ### Added
 - **Android app** (`SpicyRift.apk`), written in KernRift without Java: background playback with a media notification and lock screen controls, headset and Bluetooth buttons, album art from the file, a wake lock, and pausing when another app plays or the headphones are pulled out.

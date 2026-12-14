@@ -2,7 +2,8 @@
 // puts this behind src/main.kr or src/main_fat.kr, whose main() it renames, and takes the window's events from here.
 //   scan=<path> addraw=<path> rm=<slot> up=<slot> jump=<slot> dur=<track>=<ms> shuffle list gen    the queue
 //   load  unload  lyrics  time=<line>=<ms>  save  sib=<path>                          the lyrics of the current track
-//   size=<w>=<h>   the window's
+//   size=<w>=<h>   the window's       move=<x> release   after a click, which holds the button
+//   shows=<field>=<n>   whether the drawn window is another one when that field of the state (an offset) is n instead of 0
 //   key=<key code> then=<key code> click=<x>=<y> close mpris=<n> pos=<ms> ended ending step           kr_app_step, and what it asks for
 //   queue=<0|1> now=<ms> timing shell        the step, and then what the shell does with its flags (loading and saving)
 //   fill=<path>=<bytes>[=<how>] full                                                  save_file, on a disk that gets full
@@ -28,6 +29,8 @@ fn h_poll(u64 _xw, u64 ev) -> u64 {
     if k == 1 { return 4 }                              // the window is closed
     if k == 2 { store64(ev + 8, 1); store64(ev + 16, h_x); store64(ev + 24, h_y); return 2 }
     if k == 0 { return 0 }
+    if k == 3 { store64(ev + 8, 1); store64(ev + 16, h_x); store64(ev + 24, h_y); return 6 }
+    if k == 4 { store64(ev + 8, 1); return 5 }
     store64(ev + 8, k)
     return 1
 }
@@ -61,6 +64,16 @@ fn h_base(u64 p) -> u64 {
     u64 b = p
     while load8(p) != 0 { if load8(p) == '/' { b = p + 1 } p = p + 1 }
     return b
+}
+
+// The window, drawn into memory
+fn h_draw(u64 rt, u64 ui) -> u64 {
+    u64 fb = rt_mmap(load64(ui + 0x20) * load64(ui + 0x28) * 4 + 8192) + 4096
+    store64(ui + 0x08, rt_mmap(262144)); store64(ui + 0x18, fb)
+    store64(ui + 0x30, kr_font_blob(16)); store64(ui + 0x38, kr_font_blob(24)); store64(ui + 0x40, kr_font_blob(32))
+    store64(ui + 0x810, rt + 0xB00)
+    kr_app_render(ui)
+    return fb
 }
 
 fn main() {
@@ -120,6 +133,7 @@ fn main() {
             store64(ui + 0x90, 0)
             continue
         }
+        v = h_arg(s, "state"); if v != 0 { println(f"state {load64(ui + h_num(v))}"); continue }
         if h_is(s, "gen") != 0 { println(f"gen {kr_queue_gen(st) & 1}"); continue }
         if h_is(s, "close") != 0 { h_key = 1; continue }
         if h_is(s, "timing") != 0 { println(f"timing {ui_timing(ui)}"); continue }
@@ -146,6 +160,24 @@ fn main() {
             continue
         }
         v = h_arg(s, "size"); if v != 0 { u64 r = h_rest(v); store64(ui + 0x20, h_num(v)); store64(ui + 0x28, h_num(r)); continue }
+        v = h_arg(s, "move"); if v != 0 { h_x = h_num(v); h_key = 3; continue }
+        if h_is(s, "release") != 0 { h_key = 4; continue }
+        v = h_arg(s, "shows")
+        if v != 0 {
+            u64 r = h_rest(v)
+            u64 fld = ui + h_num(v)
+            u64 was = load64(fld)
+            store64(fld, 0)
+            u64 a0 = h_draw(rt, ui)
+            store64(fld, h_num(r))
+            u64 a1 = h_draw(rt, ui)
+            store64(fld, was)
+            u64 n = load64(ui + 0x20) * load64(ui + 0x28)
+            u64 i = 0
+            while i < n && load32(a0 + i * 4) == load32(a1 + i * 4) { i = i + 1 }
+            println(f"shows {i < n}")
+            continue
+        }
         v = h_arg(s, "scan"); if v != 0 { rt_scan_path(rt, v); continue }
         v = h_arg(s, "addraw"); if v != 0 { println(f"add {kr_queue_add(st, "t", v, "", 0)}"); continue }
         v = h_arg(s, "rm"); if v != 0 { println(f"rm {kr_queue_remove(st, h_num(v))}"); continue }

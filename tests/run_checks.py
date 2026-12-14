@@ -212,10 +212,27 @@ def sync_mode(p):
     check("sync: the last line ends it", (r[-2:], p.get("s.lrc")), (["flags 128 sync 0 line 2 slot 0", "save 1"], "[00:00.10]a\n[00:01.90]b\n"))
     r = p.go(*load, L, "step", "pos=1000", ENTER, "step", "ended", "step", "save", "ended", "step")
     check("sync: the song ends first", (r[3:], p.get("s.lrc")), (["flags 128 sync 0 line 1 slot 0", "save 1", "flags 16 sync 0 line 1 slot 1"], "[00:01.00]a\n[00:01.90]b\n"))
-    # the volume slider, and not beside the next button where both do not fit (a phone held upright, with the queue open)
-    flags = lambda *a: [int(l.split()[1]) for l in p.go(*load, *a) if l.startswith("flags")]
-    check("the volume slider", (flags("size=720=720", "click=540=688", "step"), flags("size=682=720", "click=447=688", "step"), flags("size=683=720", "click=448=688", "step")), ([1088], [0], [1088]))
-    check("no room for it", (flags("size=720=720", "queue=1", "click=243=688", "step"), flags("size=720=720", "queue=1", "click=273=688", "step")), ([0], [16]))
+    # the bar at the bottom: in a narrow window, nothing is drawn or clicked where something else is
+    flags = lambda *a: [int(l.split()[1]) for l in p.go(*load, *a) if str(l).startswith("flags")]
+    bar = lambda w, x, *a: flags(f"size={w}=720", *a, f"click={x}=688", "step")
+    shows = lambda w, field, *a: p.go(*load, "now=0", f"size={w}=720", *a, f"shows={field}")[-1]
+    check("the volume slider", (bar(720, 540), bar(682, 447), bar(683, 448)), ([1088], [0], [1088]))
+    check("no room for it", (bar(720, 243, "queue=1"), bar(720, 273, "queue=1")), ([0], [16]))
+    check("the volume slider is drawn where it works", [shows(*a) for a in ((720, "96=70"), (682, "96=70"), (683, "96=70"), (720, "96=70", "queue=1"), (1120, "96=70", "queue=1"))],
+          ["shows 1", "shows 0", "shows 1", "shows 0", "shows 1"])
+    check("the fullscreen button", [bar(*a) for a in ((320, 280), (306, 266), (307, 266), (480, 135, "queue=1"))], [[256], [0], [256], [16]])
+    check("and it is drawn where it works", [shows(*a) for a in ((320, "2048=1"), (306, "2048=1"), (307, "2048=1"), (480, "2048=1", "queue=1"))], ["shows 1", "shows 0", "shows 1", "shows 0"])
+    check("the title and the time end before the previous button", (shows(720, "248=1"), shows(320, "248=1")), ("shows 1", "shows 0"))
+    clock = lambda x: p.go(*load, "pos=1000", "size=720=720", "queue=1", f"click={x}=694", "step", "state=248")[-1]
+    check("previous does not switch the time as well", (clock(90), clock(102)), ("state 1", "state 0"))
+    drag = lambda *a: p.go(*load, *a, "step", "state=232", "state=240")[1:]
+    for w in (720, 1120):                                                  # 90 of 100: the queue opens, and the pointer is far right of the slider
+        x = w - 232 + 99
+        check(f"a drag of the volume ends when the slider moves ({w})", drag(f"size={w}=720", f"click={x}=688", "step", "queue=1", f"move={x + 1}"),
+              ["flags 1088 sync 0 line 0 slot 0", "flags 1024 sync 0 line 0 slot 0", "state 90", "state 0"])
+    check("a drag of the volume", drag("size=720=720", "click=587=688", "step", "move=543", "step", "release"),
+          ["flags 1088 sync 0 line 0 slot 0", "flags 64 sync 0 line 0 slot 0", "flags 1024 sync 0 line 0 slot 0", "state 50", "state 0"])
+    check("a drag of the position ends too", p.go(*load, "size=1120=720", "click=1000=644", "step", "queue=1", "move=1001", "step", "state=240")[-2:], ["flags 0 sync 0 line 0 slot 0", "state 0"])
     def again(*names):
         p.reset()
         for n in names: p.put(n + ".mp3", mp3()); p.put(n + ".lrc", f"[00:01.00]{n}1\n[00:02.00]{n}2\n")
@@ -546,6 +563,9 @@ def wiring():
                     ("main_fat.kr", "if rt_strlen(path) > 250 {", 2), ("main_win.kr", "if rt_strlen(path) > 250 {", 1), ("player_core.kr", "dmb()", 2),
                     ("main_android_apk.kr", "static u64[134] g_sync", 1), ("auto_sync.kr", "const u64 SYNC_BYTES = 1072", 1), ("win_files.kr", 'if wf_bool("MoveFileA", tmp, real, 0, 0, 0) == 0 { return 0 }', 1)):
         check(f"wiring: {n}: {t[:50]}", s[n].count(t), c)
+    m = s["android_media_svc.kr"]
+    check("wiring: Android: headset buttons before Android 8", re.search(r'"setFlags", "\(I\)V"\)\s*if m_flg != 0 \{\s*store64\(args \+ 0, 3\)\s*call_ptr\(fn_call_voi_a, env, g_ams_session, m_flg, args\)', m) is not None, True)
+    check("wiring: Android: the service of this package, whatever its name is", (len(re.findall(r'cn_cls, "<init>", "\(Landroid/content/Context;Ljava/lang/String;\)V"\)\s*u64 s_svc = [^\n]*\n\s*if m_cn != 0 && s_svc != 0 \{\s*store64\(args \+ 0, clazz\)', m)), [n for n in s if "org.heniokhos.spicyrift" in s[n]]), (2, []))
     mk = open(os.path.join(ROOT, "Makefile")).read()
     check("wiring: the APK is signed with the project's key", ('--apk-key="$(SPICYRIFT_APK_KEY)"' in mk, "keys/" in open(os.path.join(ROOT, ".gitignore")).read().split()), (True, True))
 
