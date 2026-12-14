@@ -2,7 +2,7 @@
 
 All notable changes to **SpicyRift** are documented in this file.
 
-## Unreleased
+## [0.4.0] - 2026-12-14
 
 ### Fixed
 - **Saving lyrics:** a `.lrc` is written whole or not at all. A full disk or a crash leaves the old file, a read-only one is not replaced, and `COULD NOT SAVE THE .lrc FILE` says so. Saving keeps permissions, links and the file's other names, on Windows too. Lyrics from inside an MP3 do not replace a `.lrc` that has something else in it.
@@ -12,13 +12,28 @@ All notable changes to **SpicyRift** are documented in this file.
 - **Windows and the fat binary:** a track that cannot be loaded no longer plays or shows the one before it, and the queue shows how long a track is.
 - **Automatic lyrics sync:** tracks that were added later are synced too. Very long lyrics no longer overflow its buffers, and a `.lrc` that was made meanwhile is not overwritten. A track that could not be synced is not tried again at every change of the queue.
 - **Android:** the window, the input queue and the activity are used under one lock, so that rotating or leaving the app no longer races with drawing. Commands from the notification and headset are not lost when several come at once.
+- **Android:** rotating no longer makes the window change its size again and again on some phones.
+- **Android:** a copy that you build under another package name has its own notification and no longer asks for the service of the installed SpicyRift.
+- **Volume slider:** it is not drawn over the play and next buttons any more in a narrow window with the queue open, such as on a phone held upright. It is hidden there.
 - **Linux sound:** a sound server that ends the connection or does not answer no longer freezes the window or uses up all open files, after which nothing could be saved.
 
 ### Changed
-- **APK signing:** the APK is signed with your own key, `keys/spicyrift.key` or `SPICYRIFT_APK_KEY`, instead of one that everybody can read. **Android does not install it over version 0.2.1 or older: uninstall that one first.**
+- **APK signing:** the APK is signed with your own key, `keys/spicyrift.key` or `SPICYRIFT_APK_KEY`, instead of one that everybody can read. **Android does not install it over version 0.3.0 (0.7.1-android): uninstall that one first.**
+- **Smaller:** one scaled font and a smaller icon. The Android app is for ARM64 only and draws straight into the window's own memory: about half the memory on a phone with 2 GB (20.1 MB → 10.5 MB). The Windows player needs only `kernel32.dll` to start.
 
 ### Added
+- **Android 5.1 to 7.1:** the app starts there and has sound, through `AudioTrack`, and headset and Bluetooth buttons work. The APK also has the v1 signature that those versions want.
 - `make check` runs the player without its window and checks the queue, the lyrics, saving and the automatic sync.
+
+## [0.3.0] - 2026-12-05
+
+### Added
+- **Android app** (`SpicyRift.apk`), written in KernRift without Java: background playback with a media notification and lock screen controls, headset and Bluetooth buttons, album art from the file, a wake lock, and pausing when another app plays or the headphones are pulled out.
+- `.flac`, `.opus` and other formats on Android, through the phone's own decoders.
+- Automatic lyrics sync on ARM64.
+
+### Fixed
+- A track that was moved or is missing no longer makes the player skip through the whole queue.
 
 ## [0.2.1] - 2026-12-03
 

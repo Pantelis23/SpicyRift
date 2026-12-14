@@ -36,8 +36,8 @@ $(APK_OUT): FORCE $(SRCS) assets/icon.png
 		--apk-key="$(SPICYRIFT_APK_KEY)" \
 		--apk-pkg=org.heniokhos.spicyrift \
 		--apk-label=SpicyRift \
-		--apk-version-code=15 \
-		--apk-version-name=0.7.1-android \
+		--apk-version-code=16 \
+		--apk-version-name=0.8.0-android \
 		--apk-icon=assets/icon.png \
 		--apk-media-service \
 		--apk-perm=READ_MEDIA_AUDIO \
