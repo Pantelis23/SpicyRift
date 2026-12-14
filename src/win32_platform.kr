@@ -36,6 +36,8 @@ static u64 p_RegisterClassExA  = 0
 static u64 p_CreateWindowExA   = 0
 static u64 p_ShowWindow        = 0
 static u64 p_UpdateWindow      = 0
+static u64 p_SetCapture        = 0
+static u64 p_ReleaseCapture    = 0
 static u64 p_PeekMessageA      = 0
 static u64 p_TranslateMessage  = 0
 static u64 p_DispatchMessageA  = 0
@@ -222,6 +224,8 @@ fn win_init_apis() -> i64 {
     p_CreateWindowExA   = GetProcAddress(m_u32, "CreateWindowExA")
     p_ShowWindow        = GetProcAddress(m_u32, "ShowWindow")
     p_UpdateWindow      = GetProcAddress(m_u32, "UpdateWindow")
+    p_SetCapture        = GetProcAddress(m_u32, "SetCapture")
+    p_ReleaseCapture    = GetProcAddress(m_u32, "ReleaseCapture")
     p_PeekMessageA      = GetProcAddress(m_u32, "PeekMessageA")
     p_TranslateMessage  = GetProcAddress(m_u32, "TranslateMessage")
     p_DispatchMessageA  = GetProcAddress(m_u32, "DispatchMessageA")
@@ -343,6 +347,19 @@ fn win_bind_ui(u64 ui, u64 rt, u64 fb_bytes) {
     g_active_ui = ui
     g_active_rt = rt
     g_active_fb_bytes = fb_bytes
+    // Windows made the window smaller where the screen is too small for it, and said so before there was a ui
+    u64[2] rc
+    rc[0] = 0; rc[1] = 0
+    if g_active_xw == 0 || p_GetClientRect == 0 { return }
+    w64_c2(p_GetClientRect, load64(g_active_xw), rc)
+    u64 nw = load32(rc + 8)
+    u64 nh = load32(rc + 12)
+    if nw >= 320 && nh >= 240 && nw < 65536 && nh < 65536 && nw * nh * 4 <= fb_bytes {
+        store64(ui + 0x20, nw)
+        store64(ui + 0x28, nh)
+        store64(g_active_xw + 0x20, nw)
+        store64(g_active_xw + 0x28, nh)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -561,11 +578,18 @@ fn kr_win_wndproc(u64 hwnd, u64 msg, u64 wp, u64 lp) -> u64 {
     if msg == 0x0201 {
         u64 mx = lp & 0xFFFF
         u64 my = (lp >> 16) & 0xFFFF
+        w64_c1(p_SetCapture, hwnd)      // a drag goes on outside the window, and its end is reported from there too
         win_push_ev(xw, 2, 1, mx, my)
         return 0
     }
     // WM_LBUTTONUP = 0x0202
     if msg == 0x0202 {
+        win_push_ev(xw, 5, 1, 0, 0)
+        w64_c1(p_ReleaseCapture, 0)
+        return 0
+    }
+    // WM_CAPTURECHANGED = 0x0215: another window has the mouse now, and the button's release goes there
+    if msg == 0x0215 {
         win_push_ev(xw, 5, 1, 0, 0)
         return 0
     }

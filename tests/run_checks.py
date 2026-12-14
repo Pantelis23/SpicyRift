@@ -236,7 +236,8 @@ def sync_mode(p):
     check("a drag of the position ends too", p.go(*load, "size=1120=720", "click=1000=644", "step", "queue=1", "move=1001", "step", "state=240")[-2:], ["flags 0 sync 0 line 0 slot 0", "state 0"])
     for q in (1, 0):
         check(f"a drag of the position while the queue slides to {q}", p.go(*load, "dur=0=100000", "dt=16", "size=1120=720", f"queue={1 - q}", f"toggle={q}", *["step"] * 5, "click=300=644", "step", "move=400", "step", "state=240")[-2:], ["flags 32 sync 0 line 0 slot 0", "state 1"])
-    check("a drag without an end is over at the next press", p.go(*load, "size=1120=720", "click=987=688", "step", "click=300=300", "step", "move=990", "step", "state=240")[-2:], ["flags 0 sync 0 line 0 slot 0", "state 0"])
+    check("a drag without an end is over at the next press", p.go(*load, "size=1120=720", "click=987=688", "step", "move=940", "step", "click=300=300", "step", "move=990", "step", "state=240")[-3:], ["flags 1024 sync 0 line 0 slot 0", "flags 0 sync 0 line 0 slot 0", "state 0"])
+    check("another button does not end a drag", p.go(*load, "size=1120=720", "click=987=688", "step", "release=3", "step", "state=240", "release", "step", "state=240")[2:], ["flags 0 sync 0 line 0 slot 0", "state 2", "flags 1024 sync 0 line 0 slot 0", "state 0"])
     def again(*names):
         p.reset()
         for n in names: p.put(n + ".mp3", mp3()); p.put(n + ".lrc", f"[00:01.00]{n}1\n[00:02.00]{n}2\n")
@@ -567,6 +568,8 @@ def wiring():
                     ("main_fat.kr", "if rt_strlen(path) > 250 {", 2), ("main_win.kr", "if rt_strlen(path) > 250 {", 1), ("player_core.kr", "dmb()", 2),
                     ("main_android_apk.kr", "static u64[134] g_sync", 1), ("auto_sync.kr", "const u64 SYNC_BYTES = 1072", 1), ("win_files.kr", 'if wf_bool("MoveFileA", tmp, real, 0, 0, 0) == 0 { return 0 }', 1)):
         check(f"wiring: {n}: {t[:50]}", s[n].count(t), c)
+    w = s["win32_platform.kr"]
+    check("wiring: Windows: a drag goes on outside the window", re.search(r"0x0201 \{[^}]*w64_c1\(p_SetCapture, hwnd\).*0x0202 \{[^}]*w64_c1\(p_ReleaseCapture, 0\).*0x0215 \{\s*win_push_ev\(xw, 5, 1", w, re.S) is not None, True)
     m = s["android_media_svc.kr"]
     check("wiring: Android: headset buttons before Android 8", re.search(r'"setFlags", "\(I\)V"\)\s*if m_flg != 0 \{\s*store64\(args \+ 0, 3\)\s*call_ptr\(fn_call_voi_a, env, g_ams_session, m_flg, args\)', m) is not None, True)
     check("wiring: Android: the service of this package, whatever its name is", (len(re.findall(r'cn_cls, "<init>", "\(Landroid/content/Context;Ljava/lang/String;\)V"\)\s*u64 s_svc = [^\n]*\n\s*if m_cn != 0 && s_svc != 0 \{\s*store64\(args \+ 0, clazz\)', m)), [n for n in s if "org.heniokhos.spicyrift" in s[n]]), (2, []))

@@ -2,7 +2,7 @@
 // puts this behind src/main.kr or src/main_fat.kr, whose main() it renames, and takes the window's events from here.
 //   scan=<path> addraw=<path> rm=<slot> up=<slot> jump=<slot> dur=<track>=<ms> shuffle list gen    the queue
 //   load  unload  lyrics  time=<line>=<ms>  save  sib=<path>                          the lyrics of the current track
-//   size=<w>=<h>   the window's       move=<x> release   after a click, which holds the button
+//   size=<w>=<h>   the window's       move=<x> release release=<button>   after a click, which holds the button
 //   dt=<ms>   how long a step takes, for what moves       state=<field>   a field of the state (an offset)
 //   shows=<field>=<n>   whether the drawn window is another one when that field of the state (an offset) is n instead of 0
 //   key=<key code> then=<key code> click=<x>=<y> close mpris=<n> pos=<ms> ended ending step           kr_app_step, and what it asks for
@@ -32,7 +32,7 @@ fn h_poll(u64 _xw, u64 ev) -> u64 {
     if k == 2 { store64(ev + 8, 1); store64(ev + 16, h_x); store64(ev + 24, h_y); return 2 }
     if k == 0 { return 0 }
     if k == 3 { store64(ev + 8, 1); store64(ev + 16, h_x); store64(ev + 24, h_y); return 6 }
-    if k == 4 { store64(ev + 8, 1); return 5 }
+    if k == 4 { store64(ev + 8, h_x); return 5 }
     store64(ev + 8, k)
     return 1
 }
@@ -165,7 +165,8 @@ fn main() {
         v = h_arg(s, "move"); if v != 0 { h_x = h_num(v); h_key = 3; continue }
         v = h_arg(s, "dt"); if v != 0 { store64(ui + 0x78, h_num(v)); continue }
         v = h_arg(s, "toggle"); if v != 0 { store64(ui + 0x98, h_num(v)); continue }
-        if h_is(s, "release") != 0 { h_key = 4; continue }
+        if h_is(s, "release") != 0 { h_x = 1; h_key = 4; continue }
+        v = h_arg(s, "release"); if v != 0 { h_x = h_num(v); h_key = 4; continue }
         v = h_arg(s, "shows")
         if v != 0 {
             u64 r = h_rest(v)

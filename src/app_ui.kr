@@ -566,7 +566,8 @@ fn kr_app_step(u64 ui) {
             i64 bar_y = wh - 92
             i64 q_w = (310 * load64(ui + 0xA0)) >> 16
             i64 main_w = ww - q_w
-            store64(ui + 0xF0, 0) // a drag whose end never came is over
+            if load64(ui + 0xF0) == 2 { ui_emit_flag(ui, 1024) } // a drag whose end never came is over
+            store64(ui + 0xF0, 0)
 
             // Top-right queue pill & lyrics/visualizer toggle pill
             if mx >= main_w - 114 && mx <= main_w - 16 && my >= 14 && my <= 46 {
@@ -675,7 +676,7 @@ fn kr_app_step(u64 ui) {
                     i = i + 1
                 }
             }
-        } else if et == 5 {
+        } else if et == 5 && load64(ev + 8) == 1 {
             // Left Mouse ButtonRelease -> end active drag (persist volume if dragging volume)
             if load64(ui + 0xF0) == 2 { ui_emit_flag(ui, 1024) }
             store64(ui + 0xF0, 0)
