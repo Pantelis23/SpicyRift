@@ -308,6 +308,7 @@ fn lx_real(u64 path, u64 out1024, u64 out4) -> u64 {
 fn lx_id() -> u64 {
     if get_target_os() == 2 { return wf_id() } else { return sx_id() }
 }
+fn lx_saving(i64 n) { if get_target_os() == 2 { } else { sx_saving(n) } }
 
 fn rt_sync_note(u64 _mp3, u64 _ok) { }
 
@@ -784,6 +785,7 @@ fn rt_pick_mp3_linux(u64 envp, u64 out_path, u64 cap) -> u64 {
     if pid == 0 {
         syscall_raw(3, rfd, 0, 0, 0, 0, 0)
         sx_hold_signals(0)
+        sx_no_sigpipe(0)
         syscall_raw(33, wfd, 1, 0, 0, 0, 0)
         syscall_raw(3, wfd, 0, 0, 0, 0, 0)
         u64[6] av1
@@ -798,10 +800,7 @@ fn rt_pick_mp3_linux(u64 envp, u64 out_path, u64 cap) -> u64 {
     u64 got = 0
     if pid > 0 {
         got = sx_read_dialog(rfd, pid, out_path, cap)
-        u64[1] wst
-        syscall_raw(61, pid, wst, 0, 0, 0, 0)
-    }
-    syscall_raw(3, rfd, 0, 0, 0, 0, 0)
+    } else { syscall_raw(3, rfd, 0, 0, 0, 0, 0) }
     while got > 0 && (load8(out_path + got - 1) == 10 || load8(out_path + got - 1) == 13) { got = got - 1 }
     store8(out_path + got, 0)
     if got > 0 { return 1 }
@@ -963,6 +962,7 @@ fn main() {
     store64(ui + 0x30, kr_font_blob(16)); store64(ui + 0x38, kr_font_blob(24)); store64(ui + 0x40, kr_font_blob(32))
     store64(ui + 0x810, rt + 0xB00)
     if get_target_os() == 2 { win_bind_ui(ui, rt, fb_bytes) } else {
+        sx_no_sigpipe(1)
         sx_hold_signals(1)
         if rt_spawn_worker(fn_addr("sx_signal_thread"), 0, 0) == 0 { sx_hold_signals(0) }     // nobody would see them
     }

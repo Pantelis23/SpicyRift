@@ -388,6 +388,15 @@ def the_end(p):
     check("end: a player that hangs is ended all the same", (p.go("hold", "hang=15"), 2 < time.time() - start < 6), ([143], True))
     k = p.put("kdialog", f"#!{sys.executable} -I\nprint(next(l for l in open('/proc/self/status') if 'SigBlk' in l) + 'a.mp3')\n"); os.chmod(k, 0o755)   # sh unblocks them itself
     check("end: the dialog does not keep signals back", p.go("hold", "dialog"), ["dialog 1 0", "SigBlk:\t" + "0" * 16, "a.mp3"])
+    for what in ("seen", "during"): check(f"end: there is time to save ({what})", p.go("hold", what + "=15"), ["saved"])
+    p.put("kdialog", "#!/bin/sh\ngrep SigIgn /proc/self/status\n")
+    r = p.go("pipe", "dialog")
+    check("end: what goes away does not end the player, and the dialog is as ever", (r[:2], [int(x.split()[1], 16) & 0x1000 for x in r[2:]]), (["pipe 1", "dialog 1 0"], [0]))
+    p.put("kdialog", "#!/bin/sh\necho a.mp3\nexec >&-\nsleep 0.5\nkill -TERM $PPID\nexec sleep 20\n")
+    start = time.time()
+    check("end: a signal closes a dialog that has answered", (p.go("hold", "dialog"), time.time() - start < 3), (["dialog 0 1", ""], True))
+    p.put("kdialog", "#!/bin/sh\nhead -c 200000 /dev/zero | tr '\\0' x\n")
+    check("end: an answer that is too long", [len(x) for x in p.go("dialog")], [len("dialog 1 0"), 249])
     p.put("kdialog", "#!/bin/sh\nkill -TERM $PPID\nexec sleep 20\n")
     start = time.time()
     check("end: a signal closes the dialog", (p.go("hold", "dialog"), time.time() - start < 3), (["dialog 0 1", ""], True))
@@ -418,6 +427,9 @@ def windows(p):
     check("saving: a new file in a folder with a long name", (p.go(f"fill={win(deep)}\\n.lrc=5=1"), p.get(deep + "/n.lrc"), os.listdir(p.path(deep))), (["write 1"], "xxxxx", ["n.lrc"]))
     node = os.stat(p.path(deep + "/n.lrc")).st_ino
     check("saving: and over it, with a new file", (p.go(f"fill={win(deep)}\\n.lrc=6=1"), p.get(deep + "/n.lrc"), os.listdir(p.path(deep)), os.stat(p.path(deep + "/n.lrc")).st_ino != node), (["write 1"], "xxxxxx", ["n.lrc"], True))
+    mine = [f"~{i}.tmp{e}" for i in range(1, 10) for e in ("", ".old", ".ol0") if i < 4 or e]      # ~4.tmp is free, and ~4.tmp.old is not
+    for n in mine: p.put(deep + "/" + n, n)
+    check("saving: names that are taken there stay", (p.go(f"fill={win(deep)}\\n.lrc=7=1", f"fill={win(deep)}\\m.lrc=5=1"), p.get(deep + "/n.lrc"), p.get(deep + "/m.lrc"), sorted(os.listdir(p.path(deep))), [p.get(deep + "/" + n) for n in mine]), (["write 1", "write 1"], "xxxxxxx", "xxxxx", sorted(mine + ["n.lrc", "m.lrc"]), mine))
     p.reset()
     for n in (242, 248):
         deep = "e" * (n - len(win("")))
@@ -493,7 +505,8 @@ def wiring():
                     ("main_android_apk.kr", "if got != sz { rt_munmap(buf, sz + 16); return 0 }", 1), ("main.kr", "if got != sz { rt_munmap(buf, sz + 16); return 0 }", 1),
                     ("main_fat.kr", "if ok == 0 { atomic_store(rt + 0x1010, 0) }", 1), ("main_win.kr", "g_sync_pair) == 0 { atomic_store(rt + 0x1010, 0) }", 1),
                     ("main.kr", "g_sync_turn = 1 - g_sync_turn", 1), ("main.kr", "+ 65536 + g_sync_turn * 65536)", 1), ("main_fat.kr", "g_sync_turn = 1 - g_sync_turn", 1), ("main_fat.kr", "g_sync_stks + g_sync_turn * 65536)", 1),
-                    ("main.kr", "if sx_signalled() != 0 { break }", 1), ("main_fat.kr", "if sx_signalled() != 0 { break }", 1), ("main.kr", "sx_hold_signals(1)\n    u64 sstk = rt_mmap(65536)\n", 1), ("main.kr", "if stid < 0 { sx_hold_signals(0) }", 1), ("main_fat.kr", "sx_hold_signals(1)\n        if rt_spawn_worker(fn_addr(\"sx_signal_thread\"), 0, 0) == 0 { sx_hold_signals(0) }", 1),
+                    ("main.kr", "if sx_signalled() != 0 { break }", 1), ("main_fat.kr", "if sx_signalled() != 0 { break }", 1), ("main.kr", "sx_no_sigpipe(1)\n    sx_hold_signals(1)\n    u64 sstk = rt_mmap(65536)\n", 1), ("main.kr", "if stid < 0 { sx_hold_signals(0) }", 1), ("main_fat.kr", "sx_no_sigpipe(1)\n        sx_hold_signals(1)\n        if rt_spawn_worker(fn_addr(\"sx_signal_thread\"), 0, 0) == 0 { sx_hold_signals(0) }", 1),
+                    ("save_over.kr", "    lx_saving(1)\n    i64 r = save_whole(path, buf, len, how)\n    lx_saving(0 - 1)\n", 1), ("main.kr", "{ sx_saving(n) }", 1), ("main_fat.kr", "{ sx_saving(n) }", 1),
                     ("main_fat.kr", "win_bind_ui(ui, rt, fb_bytes)", 1), ("main_win.kr", "win_bind_ui(ui, rt, fb_bytes)", 1),
                     ("main_fat.kr", "if rt_strlen(path) > 250 {", 2), ("main_win.kr", "if rt_strlen(path) > 250 {", 1), ("player_core.kr", "dmb()", 2),
                     ("main_android_apk.kr", "static u64[134] g_sync", 1), ("auto_sync.kr", "const u64 SYNC_BYTES = 1072", 1), ("win_files.kr", 'if wf_bool("MoveFileA", tmp, real, 0, 0, 0) == 0 { return 0 }', 1)):

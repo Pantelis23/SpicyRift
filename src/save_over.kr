@@ -4,7 +4,7 @@
 // Linux's numbers; lx_real(path, out1024, out4), which gives the file's path without links and its permissions, number of
 // names, owner and group; lx_owned(fd, uid, gid), 1 = the open file is theirs; lx_alike(real, tmp), 1 = nothing else that the
 // old file has is missing in the new one (access lists, attributes); lx_id(), a number that no other running
-// program or thread has; and rt_mmap, rt_munmap, rt_strcpy and rt_strcat.
+// program or thread has; lx_saving(1) before a file is saved and lx_saving(-1) after it; and rt_mmap, rt_munmap, rt_strcpy and rt_strcat.
 //   lx_rename may return -2: failed, and only the new file is left.
 //   lx_put_new(tmp, path) gives `tmp` that name when no file has it: 0 = done, -1 = there is one, or it failed.
 
@@ -97,6 +97,12 @@ fn save_tmp_name(u64 out1100, u64 real, u64 brief) {
 // 0 = saved, -1 = failed. A file that was there has its old text then, and one that was not is still not there.
 // -2 = see 3 at save_inside.
 fn save_file(u64 path, u64 buf, u64 len, u64 how) -> i64 {
+    lx_saving(1)
+    i64 r = save_whole(path, buf, len, how)
+    lx_saving(0 - 1)
+    return r
+}
+fn save_whole(u64 path, u64 buf, u64 len, u64 how) -> i64 {
     u8[1024] real
     u8[1104] tmp
     u64[4] st

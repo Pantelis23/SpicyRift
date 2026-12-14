@@ -80,7 +80,7 @@ fn wf_real(u64 path, u64 out1024, u64 out4) -> u64 {
     store64(out4 + 0, 0); store64(out4 + 8, load32(info + 40)); store64(out4 + 16, 0); store64(out4 + 24, 0)
     return 1
 }
-// Gives `tmp` the name of the file that is there, which has the name tmp.old meanwhile. ReplaceFile may fail after that; then
+// Gives `tmp` the name of the file that is there, which has the name tmp.old meanwhile, or tmp.ol0 to tmp.ol9 when there is one. ReplaceFile may fail after that; then
 // it gets its name back. -2 = neither file could get it.
 fn wf_rename(u64 tmp, u64 real) -> i64 {
     u8[1200] was
@@ -88,6 +88,12 @@ fn wf_rename(u64 tmp, u64 real) -> i64 {
     while load8(tmp + n) != 0 && n < 1190 { store8(was + n, load8(tmp + n)); n = n + 1 }
     store32(was + n, 0x646C6F2E)                          // ".old"
     store8(was + n + 4, 0)
+    u64 c = 48
+    while wf_attr(was) != 0xFFFFFFFF {                    // ReplaceFile would write over it
+        if c > 57 { return 0 - 1 }
+        store8(was + n + 3, c)
+        c = c + 1
+    }
     u64[8] a
     a[0] = real; a[1] = tmp; a[2] = was; a[3] = 0; a[4] = 0; a[5] = 0
     if (wf_call("ReplaceFileA", a, 6) & 0xFFFFFFFF) != 0 { wf_unlink(was); return 0 }

@@ -255,6 +255,7 @@ fn lx_unlink(u64 path) -> i64 { return sx_unlink(path) }
 fn lx_access(u64 path, u64 how) -> i64 { return sx_access(path, how) }
 fn lx_real(u64 path, u64 out1024, u64 out4) -> u64 { return sx_real(path, out1024, out4) }
 fn lx_id() -> u64 { return sx_id() }
+fn lx_saving(i64 n) { sx_saving(n) }
 
 fn rt_file_exists(u64 path) -> u64 {
     if lx_access(path, 4) == 0 { return 1 }
@@ -693,6 +694,7 @@ fn rt_pick_mp3_linux(u64 envp, u64 out_path, u64 cap) -> u64 {
     if pid == 0 {
         syscall_raw(3, rfd, 0, 0, 0, 0, 0)
         sx_hold_signals(0)
+        sx_no_sigpipe(0)
         syscall_raw(33, wfd, 1, 0, 0, 0, 0) // dup2(wfd, stdout)
         syscall_raw(3, wfd, 0, 0, 0, 0, 0)
         // Try kdialog (KDE), then zenity (GNOME/GTK)
@@ -716,10 +718,7 @@ fn rt_pick_mp3_linux(u64 envp, u64 out_path, u64 cap) -> u64 {
     u64 got = 0
     if pid > 0 {
         got = sx_read_dialog(rfd, pid, out_path, cap)
-        u64[1] wst
-        syscall_raw(61, pid, wst, 0, 0, 0, 0) // SYS_wait4
-    }
-    syscall_raw(3, rfd, 0, 0, 0, 0, 0)
+    } else { syscall_raw(3, rfd, 0, 0, 0, 0, 0) }
     while got > 0 && (load8(out_path + got - 1) == 10 || load8(out_path + got - 1) == 13) {
         got = got - 1
     }
@@ -946,6 +945,7 @@ fn main() {
 
     // Load initial track & spawn audio + MPRIS2 + background Whisper auto-sync threads
     if kr_queue_count(st) > 0 { rt_load_current_track(rt) }
+    sx_no_sigpipe(1)
     sx_hold_signals(1)
     u64 sstk = rt_mmap(65536)
     i64 stid = 0 - 1

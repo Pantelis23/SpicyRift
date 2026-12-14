@@ -12,7 +12,7 @@
 //   ending: as in the player, the end is reported in every step until another track is loaded
 //   due take thread wait fails=<n>                                                    the auto-sync
 //   putnew=<tmp>=<path>                                                               lx_put_new
-//   hold signal=<n> hang=<n> dialog                                                   the signals that end a program
+//   hold signal=<n> hang=<n> seen=<n> during=<n> pipe dialog                                                   the signals that end a program
 
 static u64 h_key = 0
 static u64 h_then = 0                                  // the key after it, in the same step
@@ -176,6 +176,26 @@ fn main() {
             continue
         }
         v = h_arg(s, "hang"); if v != 0 { syscall_raw(62, syscall_raw(39, 0, 0, 0, 0, 0, 0), h_num(v), 0, 0, 0, 0); rt_nap(8000); println_str("hung"); continue }
+        v = h_arg(s, "seen"); if v != 0 { syscall_raw(62, syscall_raw(39, 0, 0, 0, 0, 0, 0), h_num(v), 0, 0, 0, 0); rt_nap(300); sx_signalled(); rt_nap(4500); println_str("saved"); continue }
+        v = h_arg(s, "during")                          // while a file is saved, for longer than a player that hangs has
+        if v != 0 {
+            sx_saving(1)
+            syscall_raw(62, syscall_raw(39, 0, 0, 0, 0, 0, 0), h_num(v), 0, 0, 0, 0)
+            rt_nap(4000)
+            sx_saving(0 - 1)
+            rt_nap(1000)
+            println_str("saved")
+            continue
+        }
+        if h_is(s, "pipe") != 0 {                       // writing to what has gone away
+            sx_no_sigpipe(1)
+            u32[2] fds
+            syscall_raw(22, fds, 0, 0, 0, 0, 0)
+            sx_close(fds[0])
+            i64 wr = fds[1]
+            println(f"pipe {sx_write(wr, "x", 1) < 0}")
+            continue
+        }
         if h_is(s, "dialog") != 0 { u8[256] o; println(f"dialog {rt_pick_mp3_linux(cli_envp, o, 250)} {sx_signalled()}"); println_str(o); continue }
         v = h_arg(s, "fails")                           // so many tracks that failed: which are known, and does the list stay inside
         if v != 0 {

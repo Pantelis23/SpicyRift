@@ -140,6 +140,7 @@ fn lx_unlink(u64 path) -> i64 { return wf_unlink(path) }
 fn lx_access(u64 path, u64 how) -> i64 { return wf_access(path, how) }
 fn lx_real(u64 path, u64 out1024, u64 out4) -> u64 { return wf_real(path, out1024, out4) }
 fn lx_id() -> u64 { return wf_id() }
+fn lx_saving(i64 _n) { }
 
 fn rt_sync_note(u64 _mp3, u64 _ok) { }
 

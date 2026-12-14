@@ -336,6 +336,7 @@ fn lx_put_new(u64 tmp, u64 path) -> i64 {
     return rename(tmp, path)
 }
 fn lx_id() -> u64 { return gettid() }
+fn lx_saving(i64 _n) { }
 fn lx_unlink(u64 path) -> i64 { return unlink(path) }
 fn lx_access(u64 path, u64 how) -> i64 { return access(path, how) }
 fn lx_owned(i64 fd, u64 uid, u64 gid) -> u64 {

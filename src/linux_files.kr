@@ -86,13 +86,23 @@ fn sx_hold_signals(u64 hold) {
     syscall_raw(14, 1 - hold, set, 0, 8, 0, 0)            // rt_sigprocmask: 0 = SIG_BLOCK, 1 = SIG_UNBLOCK
 }
 
+// The X server and the sound server may go away: a write to them fails then, and does not end the player before it has saved.
+fn sx_no_sigpipe(u64 ignore) {
+    u64[4] act
+    act[0] = ignore; act[1] = 0; act[2] = 0; act[3] = 0   // SIG_IGN = 1, SIG_DFL = 0
+    syscall_raw(13, 13, act, 0, 8, 0, 0)
+}
+
 static u64[1] sx_came                                     // 1 = one of them has come, 2 = and the player has seen it
-fn sx_sleep(u64 sec) {
+static u64[1] sx_busy                                     // how many files are being saved
+fn sx_saving(i64 n) { atomic_add(sx_busy, n) }
+fn sx_nap(u64 ms) {
     u64[2] ts
-    ts[0] = sec; ts[1] = 0
+    ts[0] = 0; ts[1] = ms * 1000000
     syscall_raw(35, ts, 0, 0, 0, 0, 0)
 }
-// A player that hangs is ended after 3 seconds, and one that does not finish saving after 13.
+// A player that hangs is ended after 3 seconds, and one that has seen the signal after 13. A file that is being saved has a
+// minute, and the player another 3 seconds after it.
 @export
 fn sx_signal_thread(u64 _arg) {
     if get_target_os() != 2 {                             // an exported function is in the Windows program too
@@ -101,8 +111,14 @@ fn sx_signal_thread(u64 _arg) {
         i64 sig = 0
         while sig <= 0 { sig = syscall_raw(128, set, 0, 0, 8, 0, 0) }     // rt_sigtimedwait
         atomic_store(sx_came, 1)
-        sx_sleep(3)
-        if atomic_load(sx_came) == 2 { sx_sleep(10) }
+        u64 t = 0                                         // in tenths of a second
+        u64 end = 30
+        while t < end && t < 600 {
+            sx_nap(100)
+            t = t + 1
+            if atomic_load(sx_came) == 2 && end < 130 { end = 130 }
+            if atomic_load(sx_busy) != 0 && end < t + 30 { end = t + 30 }
+        }
         syscall_raw(231, 128 + sig, 0, 0, 0, 0, 0)
     }
 }
@@ -112,19 +128,30 @@ fn sx_signalled() -> u64 {
     atomic_store(sx_came, 2)
     return 1
 }
-// What the file dialog `pid` writes to the pipe `fd`. A signal closes the dialog.
+// What the file dialog `pid` writes to the pipe `fd`, until it has ended. A signal closes the dialog.
 fn sx_read_dialog(i64 fd, i64 pid, u64 out, u64 cap) -> u64 {
     u64 got = 0
-    while got + 1 < cap {
-        u32[2] p
-        p[0] = fd; p[1] = 1                               // POLLIN
-        i64 n = syscall_raw(7, p, 1, 100, 0, 0, 0)        // poll
-        if sx_signalled() != 0 { syscall_raw(62, pid, 9, 0, 0, 0, 0); return 0 }
-        if n != 0 {
+    u64 open = 1
+    while 1 == 1 {
+        if sx_signalled() != 0 {
+            syscall_raw(62, pid, 9, 0, 0, 0, 0)
+            syscall_raw(61, pid, 0, 0, 0, 0, 0)           // wait4
+            got = 0
+            break
+        }
+        if open != 0 {
+            u32[2] p
+            p[0] = fd; p[1] = 1                           // POLLIN
+            i64 n = syscall_raw(7, p, 1, 100, 0, 0, 0)    // poll
+            if n == 0 { continue }
             n = syscall_raw(0, fd, out + got, cap - 1 - got, 0, 0, 0)
-            if n <= 0 { break }
-            got = got + n
+            if n > 0 { got = got + n }
+            if n <= 0 || got + 1 >= cap { open = 0; sx_close(fd) }
+        } else {
+            if syscall_raw(61, pid, 0, 1, 0, 0, 0) != 0 { break }     // WNOHANG
+            sx_nap(20)
         }
     }
+    if open != 0 { sx_close(fd) }
     return got
 }
