@@ -1476,7 +1476,7 @@ fn spicy_apk_thread(u64 arg) -> u64 {
                 u64 bg_px = 0xFF140A0A
                 store64(ui + 0x20, g_ui_w)
                 store64(ui + 0x28, g_ui_h)
-                if g_buf_w == bw && g_buf_h == bh && bstride >= bw {
+                if g_buf_w == bw && g_buf_h == bh && bstride >= bw && g_pad_top + g_ui_h <= bh {
                     // Direct zero-copy render into ANativeWindow buffer for ANY GPU stride (saves ~3.3 MB RAM + full blit!)
                     if sw_fb != 0 { free(sw_fb); sw_fb = 0; sw_fb_cap = 0 }
                     g_sp_fb_stride = bstride

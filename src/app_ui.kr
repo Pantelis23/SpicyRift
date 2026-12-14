@@ -869,7 +869,7 @@ fn kr_app_render(u64 ui) {
     u64 font16 = load64(ui + 0x30)
     u64 font24 = load64(ui + 0x38)
     u64 font32 = load64(ui + 0x40)
-    if fb == 0 || ww == 0 || wh == 0 { return }
+    if fb == 0 || rscr == 0 || ww == 0 || wh == 0 { return }
 
     // 1. Animated blurred fluid background
     u64 cols = ui + 0x140

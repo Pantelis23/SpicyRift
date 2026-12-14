@@ -223,7 +223,7 @@ def sync_mode(p):
     check("the fullscreen button", [bar(*a) for a in ((320, 280), (306, 266), (307, 266), (480, 135, "queue=1"))], [[256], [0], [256], [16]])
     check("and it is drawn where it works", [shows(*a) for a in ((320, "2048=1"), (306, "2048=1"), (307, "2048=1"), (480, "2048=1", "queue=1"))], ["shows 1", "shows 0", "shows 1", "shows 0"])
     check("the title and the time end before the previous button", (shows(720, "248=1"), shows(320, "248=1")), ("shows 1", "shows 0"))
-    check("the background of a 4K window reaches its edge", [p.go("size=3840=2160", f"colors={x}={x + 600}")[-1] for x in (1000, 2600, 3200)], ["colors 1"] * 3)
+    check("the background of a 4K window reaches its edge", [p.go("size=3840=2160", f"colors={x}={x + 600}")[-1] for x in (1000, 2600, 3200)] + [p.go("size=2880=5120", "colors=1000=1600")[-1]], ["colors 1 1"] * 4)
     clock = lambda x: p.go(*load, "pos=1000", "size=720=720", "queue=1", f"click={x}=694", "step", "state=248")[-1]
     check("previous does not switch the time as well", (clock(119), clock(121)), ("state 1", "state 0"))
     check("the time is not previous", (bar(720, 119, "queue=1"), bar(720, 120, "queue=1"), bar(1120, 454), bar(1120, 455)), ([0], [16], [0], [16]))
@@ -579,6 +579,9 @@ def wiring():
         check(f"wiring: {n}: room for a large window", (s[n].count("= rt_mmap(FB_TILE_BYTES)"), s[n].count("u64 fb_bytes = FB_MAX_BYTES")), (1, int("android" not in n)))
     f = dict(re.findall(r"const u64 (FB_\w+)\s*= (\d+)", s["fb_renderer.kr"]))
     check("wiring: every tile has its room", int(f["FB_TILE_BYTES"]), int(f["FB_TILES_W"]) * int(f["FB_TILES_H"]) * 4)
+    check("wiring: 4K and more fit into what is allocated", int(f["FB_MAX_BYTES"]) >= 7680 * 2160 * 4, True)
+    check("wiring: Windows: and nothing returns before it is stored", re.search(r"\nfn win_bind_ui\(.*?\n\}", w, re.S).group(0).count("return"), 1)
+    check("wiring: Android: drawn directly only where it fits", a.count("bstride >= bw && g_pad_top + g_ui_h <= bh {"), 1)
     m = s["android_media_svc.kr"]
     check("wiring: Android: headset buttons before Android 8", re.search(r'"setFlags", "\(I\)V"\)\s*if m_flg != 0 \{\s*store64\(args \+ 0, 3\)\s*call_ptr\(fn_call_voi_a, env, g_ams_session, m_flg, args\)', m) is not None, True)
     check("wiring: Android: the service of this package, whatever its name is", (len(re.findall(r'cn_cls, "<init>", "\(Landroid/content/Context;Ljava/lang/String;\)V"\)\s*u64 s_svc = [^\n]*\n\s*if m_cn != 0 && s_svc != 0 \{\s*store64\(args \+ 0, clazz\)', m)), [n for n in s if "org.heniokhos.spicyrift" in s[n]]), (2, []))
