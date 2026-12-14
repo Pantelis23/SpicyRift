@@ -1,19 +1,22 @@
 // tests/player_host.kr -- the Linux player without its window, driven by the steps on the command line. run_checks.py
-// puts this behind src/main.kr, whose main() it renames, and takes the window's events from here.
+// puts this behind src/main.kr or src/main_fat.kr, whose main() it renames, and takes the window's events from here.
 //   scan=<path> addraw=<path> rm=<slot> up=<slot> jump=<slot> dur=<track>=<ms> shuffle list gen    the queue
 //   load  unload  lyrics  time=<line>=<ms>  save  sib=<path>                          the lyrics of the current track
-//   key=<key code> then=<key code> click=<x>=<y> close mpris=<n> pos=<ms> ended step                  kr_app_step, and what it asks for
+//   key=<key code> then=<key code> click=<x>=<y> close mpris=<n> pos=<ms> ended ending step           kr_app_step, and what it asks for
 //   queue=<0|1> now=<ms> timing shell        the step, and then what the shell does with its flags (loading and saving)
 //   fill=<path>=<bytes>[=<how>] full                                                  save_file, on a disk that gets full
 //   taken=<n>=<path>  the next n names for a new file beside this one exist already
 //   chmod=<decimal>=<path>
 //   deny=<n>[=<k>]   system call n fails from here on (with k only when its third argument is k)
 //   whisper=<name>   kr_whisper_sync_track on <name>.mp3
-//   due take thread wait                                                              the auto-sync
+//   ending: as in the player, the end is reported in every step until another track is loaded
+//   due take thread wait fails=<n>                                                    the auto-sync
+//   putnew=<tmp>=<path>  signal=<n>                                                   lx_put_new, the signals that end a program
 
 static u64 h_key = 0
 static u64 h_then = 0                                  // the key after it, in the same step
 static u64 h_x = 0
+static u64 h_ending = 0
 static u64 h_y = 0
 fn h_poll(u64 _xw, u64 ev) -> u64 {
     u64 k = h_key
@@ -94,10 +97,11 @@ fn main() {
         }
         if h_is(s, "save") != 0 { println(f"save {rt_save_current_lrc(rt)}"); continue }
         if h_is(s, "step") != 0 || h_is(s, "shell") != 0 {
+            if h_ending != 0 { store64(ui + 0x90, 1) }
             kr_app_step(ui)
             u64 fl = load64(ui + 0xC0)
             if h_is(s, "shell") != 0 {
-                if (fl & 16) != 0 { rt_load_current_track(rt) }
+                if (fl & 16) != 0 { rt_load_current_track(rt); h_ending = 0 }
                 if (fl & 128) != 0 { ui_saved(ui, rt_save_current_lrc(rt)) }
                 print_str(f"shown {load64(ui + 0x9A8) > load64(ui + 0x80)} ")
             }
@@ -109,6 +113,7 @@ fn main() {
         if h_is(s, "close") != 0 { h_key = 1; continue }
         if h_is(s, "timing") != 0 { println(f"timing {ui_timing(ui)}"); continue }
         if h_is(s, "ended") != 0 { store64(ui + 0x90, 1); continue }
+        if h_is(s, "ending") != 0 { h_ending = 1; continue }
         if h_is(s, "due") != 0 { println(f"due {sync_due(rt + 0x1000)}"); continue }
         if h_is(s, "take") != 0 { println(f"take {sync_take(rt + 0x1000)}"); continue }
         if h_is(s, "thread") != 0 {
@@ -145,6 +150,28 @@ fn main() {
         v = h_arg(s, "pos"); if v != 0 { store64(ui + 0x48, h_num(v)); continue }
         v = h_arg(s, "sib"); if v != 0 { u8[256] o; print_str("sib "); print(kr_sibling(o, v, ".lrc")); print_str(" "); println_str(o); continue }
         v = h_arg(s, "chmod"); if v != 0 { u64 r = h_rest(v); syscall_raw(90, r, h_num(v), 0, 0, 0, 0); continue }
+        v = h_arg(s, "putnew"); if v != 0 { u64 r = h_rest(v); println(f"put {lx_put_new(v, r) == 0}"); continue }
+        v = h_arg(s, "signal")
+        if v != 0 {
+            sx_hold_signals(1)
+            print_str(f"signal {sx_signalled()} ")
+            syscall_raw(62, syscall_raw(39, 0, 0, 0, 0, 0, 0), h_num(v), 0, 0, 0, 0)
+            print_str(f"{sx_signalled()} ")
+            println(sx_signalled())
+            sx_hold_signals(0)
+            continue
+        }
+        v = h_arg(s, "fails")                           // so many tracks that failed: which are known, and does the list stay inside
+        if v != 0 {
+            u64 sy = rt + 0x1000
+            u64 behind = kr_fnv1a_str("other")          // what is behind the list is not part of it
+            store64(sy + SYNC_BYTES, behind)
+            u64 n = h_num(v)
+            u64 i = 0
+            while i < n { sync_note_failed(sy, f"t{i}"); i = i + 1 }
+            println(f"fails {sync_failed(sy, "t0")} {sync_failed(sy, f"t{n - 1}")} {sync_failed(sy, "other")} {load64(sy + SYNC_BYTES) == behind}")
+            continue
+        }
         v = h_arg(s, "taken")
         if v != 0 {
             u64 r = h_rest(v)

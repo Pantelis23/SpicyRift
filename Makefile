@@ -45,7 +45,7 @@ $(APK_OUT): FORCE $(SRCS) assets/icon.png
 		src/main_android_apk.kr -o $(APK_OUT)
 
 check:
-	KRC="$(KRC)" python3 tests/run_checks.py
+	KRC="$(KRC)" WINE="$(WINE)" python3 tests/run_checks.py
 
 run: $(TARGET)
 	./$(TARGET) ./tracks

@@ -692,6 +692,7 @@ fn rt_pick_mp3_linux(u64 envp, u64 out_path, u64 cap) -> u64 {
     i64 pid = syscall_raw(57, 0, 0, 0, 0, 0, 0) // SYS_fork
     if pid == 0 {
         syscall_raw(3, rfd, 0, 0, 0, 0, 0)
+        sx_hold_signals(0)
         syscall_raw(33, wfd, 1, 0, 0, 0, 0) // dup2(wfd, stdout)
         syscall_raw(3, wfd, 0, 0, 0, 0, 0)
         // Try kdialog (KDE), then zenity (GNOME/GTK)
@@ -949,6 +950,7 @@ fn main() {
 
     // Load initial track & spawn audio + MPRIS2 + background Whisper auto-sync threads
     if kr_queue_count(st) > 0 { rt_load_current_track(rt) }
+    sx_hold_signals(1)
     u64 astk = rt_mmap(65536)
     u64 mstk = rt_mmap(65536)
     kr_spawn_thread(fn_addr("kr_audio_thread"), rt, astk + 65536)
@@ -959,6 +961,7 @@ fn main() {
     u64 start_t = last_t
 
     while load64(rt + 0x00) == 0 {
+        if sx_signalled() != 0 { break }
         u64 t_now = rt_now_ms(ts)
         u64 dt    = t_now - last_t
         last_t    = t_now
@@ -1044,8 +1047,8 @@ fn main() {
         rt_sleep_ms(ts, 16)
     }
 
-    // The window went away by itself while lines were timed
-    if load64(ui + 0xA8) != 0 { rt_save_current_lrc(rt) }
+    // The window went away by itself, or a signal came, while lines were timed
+    if ui_timing(ui) != 0 { rt_save_current_lrc(rt) }
     kr_x11_close(xw)
     syscall_raw(231, 0, 0, 0, 0, 0, 0)
 }

@@ -338,8 +338,10 @@ fn win_vk_to_keysym(u64 vk) -> u64 {
     return 0
 }
 
-fn win_bind_ui(u64 ui, u64 fb_bytes) {
+static u64 g_active_rt = 0
+fn win_bind_ui(u64 ui, u64 rt, u64 fb_bytes) {
     g_active_ui = ui
+    g_active_rt = rt
     g_active_fb_bytes = fb_bytes
 }
 
@@ -508,6 +510,11 @@ fn kr_win_wndproc(u64 hwnd, u64 msg, u64 wp, u64 lp) -> u64 {
     // WM_CLOSE = 0x0010, WM_DESTROY = 0x0002
     if msg == 0x0010 || msg == 0x0002 {
         win_push_ev(xw, 4, 0, 0, 0)
+        return 0
+    }
+    // WM_ENDSESSION = 0x0016: the user logs off or the computer is switched off, and Windows ends the program after this
+    if msg == 0x0016 {
+        if wp != 0 && g_active_ui != 0 { if ui_timing(g_active_ui) != 0 { rt_save_current_lrc(g_active_rt) } }
         return 0
     }
     // WM_ERASEBKGND = 0x0014 -> return 1 (we paint every pixel, prevents flicker)

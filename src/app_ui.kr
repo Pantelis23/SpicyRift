@@ -408,8 +408,8 @@ fn kr_app_step(u64 ui) {
         }
     }
 
-    // Auto-advance (or Repeat-One) on track end
-    if load64(ui + 0x90) != 0 && kr_queue_count(st) > 0 && load64(ui + 0x9B0) == 0 {
+    // Auto-advance (or Repeat-One) on track end. Not when another one is loaded anyway: it is the old one's end.
+    if load64(ui + 0x90) != 0 && kr_queue_count(st) > 0 && load64(ui + 0x9B0) == 0 && (load64(ui + 0xC0) & 16) == 0 {
         store64(ui + 0x90, 0)
         if load64(ui + 0xA8) != 0 {
             // The song is over before every line was timed: keep what was. The end is reported again, and then it goes on.
@@ -426,10 +426,11 @@ fn kr_app_step(u64 ui) {
         }
     }
 
-    // Drain X11 events directly via x11_wire.kr
+    // Drain X11 events directly via x11_wire.kr. What comes after a save, a load or the end waits for the next step: it
+    // is meant for what is there then.
     u64 ev = ui + 0x100
     u64 guard = 0
-    while guard < 64 && load64(ui + 0x9B0) == 0 {
+    while guard < 64 && load64(ui + 0x9B0) == 0 && (load64(ui + 0xC0) & (1 | 16 | 128)) == 0 {
         guard = guard + 1
         u64 et = kr_x11_poll_event(xw, ev)
         if et == 0 { break }

@@ -92,7 +92,8 @@ fn save_tmp_name(u64 out1100, u64 real) {
 // A file with more names than one, of another owner or with an access list would not be the same one any more: that is written inside.
 // how: 1 = wait until it is on the disk; 2 = only when there is no such file yet, also when one is made meanwhile.
 // 0 = saved, -1 = failed. A file that was there has its old text then, and one that was not is still not there.
-// -2 = see 3 at save_inside.
+// -2 = see 3 at save_inside. Where no other file can be made beside it, as its name would be too long, a new file gets its
+// bytes directly.
 fn save_file(u64 path, u64 buf, u64 len, u64 how) -> i64 {
     u8[1024] real
     u8[1104] tmp
@@ -129,6 +130,11 @@ fn save_file(u64 path, u64 buf, u64 len, u64 how) -> i64 {
             if r == 0 { return 0 }
             if r == 0 - 2 { return 0 - 2 }
             lx_unlink(tmp)
+        } else if there == 0 {
+            fd = lx_open(real, 193, mode)
+            if fd < 0 { return 0 - 1 }
+            if save_fd(fd, buf, len, how) != 0 { return 0 }
+            lx_unlink(real)
         }
         if there == 0 { return 0 - 1 }
     }

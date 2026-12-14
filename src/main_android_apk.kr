@@ -53,6 +53,7 @@ extern fn fsync(i64 fd) -> i32
 extern fn ftruncate(i64 fd, i64 len) -> i32
 extern fn fchmod(i64 fd, u64 mode) -> i32
 extern fn link(u64 oldp, u64 newp) -> i32
+extern fn readlink(u64 path, u64 buf, u64 n) -> i64
 extern fn gettid() -> i32
 extern fn fstat(i64 fd, u64 st) -> i32
 extern fn stat(u64 path, u64 st) -> i32
@@ -330,7 +331,8 @@ fn lx_fchmod(i64 fd, u64 mode) -> i64 { fchmod(fd, mode); return 0 }
 fn lx_rename(u64 oldp, u64 newp) -> i64 { return rename(oldp, newp) }
 fn lx_put_new(u64 tmp, u64 path) -> i64 {
     if link(tmp, path) == 0 { unlink(tmp); return 0 }
-    if access(path, 0) == 0 { return 0 - 1 }              // else /sdcard, which has no hard links
+    u8[8] to
+    if access(path, 0) == 0 || readlink(path, to, 8) >= 0 { return 0 - 1 }     // else /sdcard, which has no hard links
     return rename(tmp, path)
 }
 fn lx_id() -> u64 { return gettid() }

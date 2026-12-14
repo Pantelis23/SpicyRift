@@ -35,16 +35,23 @@ fn kr_unlock(u64 ptr) {
     atomic_store(ptr, 0)
 }
 
-fn kr_spawn_thread(u64 fn_ptr, u64 arg) -> u64 {
-    u64 pair = rt_mmap(64)
+// pair: 16 bytes for what the thread is to do, or 0 for new ones
+fn kr_spawn_thread(u64 fn_ptr, u64 arg, u64 pair) -> u64 {
+    u64 own = 0
+    if pair == 0 { pair = rt_mmap(64); own = pair }
     if pair == 0 { return 0 }
     store64(pair + 0, fn_ptr)
     store64(pair + 8, arg)
     // CreateThread(NULL, 0, g_thread_thunk, pair, 0, NULL)
     u64 h = w64_c6(p_CreateThread, 0, 0, g_thread_thunk, pair, 0, 0)
-    if h == 0 { rt_munmap(pair, 64); return 0 }
+    if h == 0 { if own != 0 { rt_munmap(own, 64) } return 0 }
     CloseHandle(h)                                        // the thread runs on without it
     return 1
+}
+
+static u64[2] g_sync_pair                                 // one is enough: only one of these threads runs at a time
+fn rt_start_sync(u64 rt) {
+    if kr_spawn_thread(fn_addr("kr_sync_thread"), rt + 0x1000, g_sync_pair) == 0 { atomic_store(rt + 0x1010, 0) }
 }
 
 // ---------------------------------------------------------------------------
@@ -302,6 +309,7 @@ fn rt_load_current_track(u64 rt) {
 
     u64 dur_ms = 0
     if rate > 0 { dur_ms = (nfr * 1152 * 1000) / rate }
+    kr_queue_set_dur(st, tid, dur_ms)
 
     kr_lock(rt + 0x28)
     u64 old_raw = load64(rt + 0x68)
@@ -729,10 +737,10 @@ fn main() {
     store64(ui + 0x38, kr_font_blob(24))
     store64(ui + 0x40, kr_font_blob(32))
     store64(ui + 0x810, rt + 0xB00)
-    win_bind_ui(ui, fb_bytes)
+    win_bind_ui(ui, rt, fb_bytes)
 
     if kr_queue_count(st) > 0 { rt_load_current_track(rt) }
-    kr_spawn_thread(fn_addr("kr_audio_thread"), rt)
+    kr_spawn_thread(fn_addr("kr_audio_thread"), rt, 0)
 
     u64 last_t  = rt_now_ms()
     u64 start_t = last_t
@@ -759,9 +767,7 @@ fn main() {
                 rt_use_lyrics_file(rt, kr_queue_lrc_path(st, kr_queue_slot_track(st, kr_queue_cur_slot(st))))
             }
         }
-        if sync_due(rt + 0x1000) != 0 {
-            if kr_spawn_thread(fn_addr("kr_sync_thread"), rt + 0x1000) == 0 { atomic_store(rt + 0x1010, 0) }
-        }
+        if sync_due(rt + 0x1000) != 0 { rt_start_sync(rt) }
 
         store64(ui + 0x48, pos_ms)
         store64(ui + 0x50, dur_ms)
@@ -835,7 +841,7 @@ fn main() {
     }
 
     // The window went away by itself while lines were timed
-    if load64(ui + 0xA8) != 0 { rt_save_current_lrc(rt) }
+    if ui_timing(ui) != 0 { rt_save_current_lrc(rt) }
     kr_x11_close(xw)
     ExitProcess(0)
 }

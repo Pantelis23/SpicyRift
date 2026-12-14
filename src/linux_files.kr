@@ -59,9 +59,39 @@ fn sx_real(u64 path, u64 out1024, u64 out4) -> u64 {
     return 1
 }
 fn sx_id() -> u64 { return syscall_raw(186, 0, 0, 0, 0, 0, 0) }          // gettid
-// A file system without hard links says EPERM or EOPNOTSUPP
+// A file system without hard links says EPERM or EOPNOTSUPP. EEXIST is also said of a link to a file that is not there,
+// as on a disk that is not mounted: that stays too.
 fn sx_put_new(u64 tmp, u64 path) -> i64 {
-    if syscall_raw(86, tmp, path, 0, 0, 0, 0) == 0 { sx_unlink(tmp); return 0 }
-    if sx_access(path, 0) == 0 { return 0 - 1 }
+    i64 r = syscall_raw(86, tmp, path, 0, 0, 0, 0)
+    if r == 0 { sx_unlink(tmp); return 0 }
+    if r == 0 - 17 || sx_access(path, 0) == 0 { return 0 - 1 }
     return sx_rename(tmp, path)
+}
+
+// The signals that end a program (SIGHUP, SIGINT, SIGTERM) are kept back and asked for, so that the player can save first.
+// One that is ignored, as nohup does, stays so. Threads that are started later keep them back as well.
+fn sx_hold_signals(u64 hold) {
+    u64[1] set
+    set[0] = 0
+    u64 sig = 1
+    while sig <= 15 {
+        if sig <= 2 || sig == 15 {
+            u64[4] act
+            act[0] = 0
+            syscall_raw(13, sig, 0, act, 8, 0, 0)         // rt_sigaction
+            if act[0] != 1 { set[0] = set[0] | (1 << (sig - 1)) }
+        }
+        sig = sig + 1
+    }
+    syscall_raw(14, 1 - hold, set, 0, 8, 0, 0)            // rt_sigprocmask: 0 = SIG_BLOCK, 1 = SIG_UNBLOCK
+}
+// 1 = one of them has come
+fn sx_signalled() -> u64 {
+    u64[1] set
+    set[0] = 0x4003
+    u64[2] no_wait
+    no_wait[0] = 0; no_wait[1] = 0
+    i64 r = syscall_raw(128, set, 0, no_wait, 8, 0, 0)    // rt_sigtimedwait
+    if r > 0 { return 1 }
+    return 0
 }

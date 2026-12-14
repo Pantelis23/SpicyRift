@@ -1,0 +1,88 @@
+// tests/win_host.kr -- the same for the Windows code: run_checks.py puts this behind src/main_win.kr or src/main_fat.kr
+//   scan=<path> list load sync time=<line>=<ms>
+//   fill=<path>=<bytes>=<how>        save_file
+//   lose=<n>   ReplaceFile fails: 1 = the old file has the other name by then (as with error 1177), 2 = nothing has happened
+//   logoff=<n> WM_ENDSESSION
+
+static u64 h_lose = 0
+fn h_poll(u64 _xw, u64 _ev) -> u64 { return 0 }
+fn h_replace(u64 a) -> u64 {
+    if h_lose == 0 { return wf_call("ReplaceFileA", a, 6) }
+    if h_lose == 1 { wf_bool("MoveFileA", load64(a), load64(a + 16), 0, 0, 0) }
+    return 0
+}
+
+static u8[1024] h_val
+fn h_arg(u64 step, u64 name) -> u64 {
+    u64 n = rt_strlen(name)
+    u64 i = 0
+    while i < n { if load8(step + i) != load8(name + i) { return 0 } i = i + 1 }
+    if load8(step + n) != '=' { return 0 }
+    rt_strcpy(h_val, step + n + 1, 1024)
+    return h_val
+}
+// The part of `s` after its first '=', which becomes the end of the part before it
+fn h_rest(u64 s) -> u64 {
+    while load8(s) != 0 && load8(s) != '=' { s = s + 1 }
+    if load8(s) == 0 { return s }
+    store8(s, 0)
+    return s + 1
+}
+fn h_num(u64 s) -> u64 {
+    u64 n = 0
+    while load8(s) >= '0' && load8(s) <= '9' { n = n * 10 + load8(s) - 48; s = s + 1 }
+    return n
+}
+
+fn main() {
+    if win_init_apis() != 0 { exit(95) }
+    u64 rt = rt_mmap(8192)
+    u64 st = rt_mmap(512 * 1024)
+    u64 ui = rt_mmap(4096)
+    store64(rt + 0x30, st)
+    store64(rt + 0x38, rt_mmap(65536))
+    store64(rt + 0xD0, rt_mmap(8192))
+    store64(rt + 0x1000, st)
+    store64(ui, st)
+    win_bind_ui(ui, rt, 0)
+    kr_queue_clear(st)
+    u64 a = 1
+    while a < cli_argc {
+        u64 s = load64(cli_argv + a * 8)
+        a = a + 1
+        u64 v = 0
+        if kr_path_eq(s, "list") != 0 {
+            u64 i = 0
+            while i < kr_queue_count(st) {
+                u64 p = kr_queue_path(st, i)
+                u64 b = p
+                while load8(p) != 0 { if load8(p) == 92 { b = p + 1 } p = p + 1 }
+                print(i); print_str(" "); println_str(b)
+                i = i + 1
+            }
+            println(f"{kr_queue_count(st)} tracks")
+            continue
+        }
+        if kr_path_eq(s, "load") != 0 { rt_load_current_track(rt); println(f"{kr_queue_get_dur(st, 0)} ms"); continue }
+        if kr_path_eq(s, "sync") != 0 { store64(ui + 0xA8, 1); continue }
+        v = h_arg(s, "scan"); if v != 0 { rt_scan_path(rt, v); continue }
+        v = h_arg(s, "time"); if v != 0 { u64 r = h_rest(v); kr_lyrics_set_time_ms(st, h_num(v), h_num(r)); continue }
+        v = h_arg(s, "lose"); if v != 0 { h_lose = h_num(v); continue }
+        v = h_arg(s, "logoff"); if v != 0 { kr_win_wndproc(0, 0x16, h_num(v), 0); println_str("logoff"); continue }
+        v = h_arg(s, "fill")
+        if v != 0 {
+            u64 r1 = h_rest(v)
+            u64 r2 = h_rest(r1)
+            u64 n = h_num(r1)
+            u64 b = rt_mmap(n + 1)
+            u64 i = 0
+            while i < n { store8(b + i, 'x'); i = i + 1 }
+            i64 r = save_file(v, b, n, h_num(r2))
+            if r == 0 - 2 { println_str("write damaged") } else { println(f"write {r == 0}") }
+            continue
+        }
+        print_str("no such step: "); println_str(s)
+        exit(2)
+    }
+    exit(0)
+}

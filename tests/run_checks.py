@@ -2,6 +2,7 @@
 """Checks SpicyRift's queue, lyrics and files with the real functions, without a window or sound.
 
     make check                       needs krc, and runs on Linux x86_64
+    make check WINE=wine             the Windows code as well
 """
 import os, re, shutil, subprocess, sys, tempfile
 
@@ -9,19 +10,22 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 KRC = os.environ.get("KRC", "krc")
 passed = failed = 0
+which = ""
 
 
 def check(name, got, want):
     global passed, failed
+    name = which + name
     if got == want: passed += 1
     else:
         failed += 1
         print(f"FAIL {name}\n  want {want!r}\n  got  {got!r}")
 
 
-def build(tmp):
-    """src/main.kr with its main() and its window events taken away, and player_host.kr behind it."""
+def build(tmp, main, host, target):
+    """src/<main> with its main() and its window events taken away, and <host> behind it."""
     src = os.path.join(tmp, "src")
+    shutil.rmtree(src, ignore_errors=True)
     shutil.copytree(os.path.join(ROOT, "src"), src)
 
     def sub(name, old, new):
@@ -29,18 +33,22 @@ def build(tmp):
         text = open(p).read()
         assert text.count(old) == 1, (name, old)
         open(p, "w").write(text.replace(old, new))
-    sub("main.kr", "\nfn main() {", "\nfn player_main() {")
+    sub(main, "\nfn main() {", "\nfn player_main() {")
     sub("app_ui.kr", "u64 et = kr_x11_poll_event(xw, ev)", "u64 et = h_poll(xw, ev)")
-    with open(os.path.join(src, "main.kr"), "a") as f: f.write("\n" + open(os.path.join(HERE, "player_host.kr")).read())
-    exe = os.path.join(tmp, "host")
-    r = subprocess.run([KRC, "--arch=x86_64", "--target=linux", "--emit=elfexe", os.path.join(src, "main.kr"), "-o", exe], capture_output=True, text=True)
+    if target == "windows": sub("win_files.kr", 'wf_call("ReplaceFileA", a, 6)', "h_replace(a)")
+    code = open(os.path.join(src, main)).read() + "\n" + open(os.path.join(HERE, host)).read()
+    if "static u64 cli_argc" not in code: code += "\nstatic u64 cli_argc = 0\nstatic u64 cli_argv = 0\n"
+    open(os.path.join(src, main), "w").write(code)
+    exe = os.path.join(tmp, "host.exe" if target == "windows" else "host")
+    if os.path.exists(exe): os.remove(exe)
+    r = subprocess.run([KRC, "--arch=x86_64", "--target=" + target, os.path.join(src, main), "-o", exe], capture_output=True, text=True)
     if r.returncode != 0 or not os.path.exists(exe): sys.exit("the test program cannot be built:\n" + r.stdout[-3000:] + r.stderr[-3000:])
     return exe
 
 
 class Player:
-    def __init__(self, tmp):
-        self.exe, self.dir = build(tmp), os.path.join(tmp, "music")
+    def __init__(self, tmp, main="main.kr", host="player_host.kr", target="linux", run=("timeout", "60")):
+        self.exe, self.dir, self.run = build(tmp, main, host, target), os.path.join(tmp, "music"), run
         self.reset()
 
     def reset(self):
@@ -59,7 +67,7 @@ class Player:
     def get(self, n): return open(self.path(n), "rb").read().decode() if os.path.exists(self.path(n)) else None
 
     def go(self, *steps, cwd=None, umask=0o22):
-        r = subprocess.run(["timeout", "60", self.exe, *steps], capture_output=True, cwd=cwd or self.dir, umask=umask)
+        r = subprocess.run([*self.run, self.exe, *steps], capture_output=True, cwd=cwd or self.dir, umask=umask)
         t = r.stdout.decode(errors="replace").splitlines()
         return t if r.returncode == 0 else [r.returncode, *t]
 
@@ -225,9 +233,26 @@ def sync_mode(p):
             check(f"sync: the second {how} leaves it", r[6].split(" ", 2)[2], then)
     again("s", "t", "u")
     r = p.go(*timed, N, "then=108", "shell", "shell", "shell")             # L right after N: it waits, and is for the next track
-    check("sync: a key that comes before the save is done waits", (r[3:], p.get("s.lrc")), (["shown 0 " + ONE, "shown 0 flags 56 sync 1 line 0 slot 1", "shown 0 flags 0 sync 1 line 0 slot 1"], TWO))
+    check("sync: a key that comes before the save is done waits", (r[3:], p.get("s.lrc")), (["shown 0 " + ONE, "shown 0 flags 16 sync 0 line 1 slot 1", "shown 0 flags 40 sync 1 line 0 slot 1"], TWO))
+    # the save and what leaves the track in one step
+    for how, first in (("L", [L]), ("the song's end", ["ending"])):
+        for then, want, leaves in ((N[4:], "flags 16 sync 0 line 1 slot 1", "N"), ("65307", "flags 1 sync 0 line 1 slot 0", "Escape")):
+            if how != "L" and leaves != "N": continue
+            again("s", "t", "u")
+            r = p.go(*timed, *first, f"{'then' if how == 'L' else 'key'}={then}", "shell", "shell")
+            check(f"sync: {how}, and {leaves} in the same step", (r[3:], p.get("s.lrc"), p.get("t.lrc")), (["shown 0 " + ONE, "shown 0 " + want], TWO, "[00:01.00]t1\n[00:02.00]t2\n"))
+    again("s", "t")
+    r = p.go(*timed, "pos=1900", ENTER, "then=110", "shell", "shell")
+    check("sync: the last line, and N in the same step", (r[3:], p.get("s.lrc")), (["shown 0 flags 128 sync 0 line 2 slot 0", "shown 0 flags 16 sync 0 line 2 slot 1"], "[00:01.50]s1\n[00:01.90]s2\n"))
+    again("s", "t"); os.remove(p.path("t.lrc"))
+    r = p.go(f"scan={p.dir}", "load", N, "then=108", "shell", "shell", "timing")
+    check("sync: N, and L in the same step: there is nothing to time in the next track", r[1:], ["shown 0 flags 16 sync 0 line 0 slot 1", "shown 0 flags 0 sync 0 line 0 slot 1", "timing 0"])
+    for how, step, slot in (("N", [N], 1), ("a row of the queue", ["queue=1", f"click=900={78 + 88 + 9}"], 2)):
+        again("s", "t", "u")
+        r = p.go(*timed, *step, "shell", "ending", "shell", "shell")
+        check(f"sync: left by {how}, the song ends during the save, and only one counts", r[3:], ["shown 0 " + ONE, f"shown 0 flags 16 sync 0 line 1 slot {slot}", f"shown 0 flags 0 sync 0 line 1 slot {slot}"])
     again("s", "t", "u")
-    r = p.go(*timed, "mpris=6", "ended", "shell", "shell", "shell")        # the song ends in the same step: only one of them counts
+    r = p.go(*timed, "mpris=6", "ending", "shell", "shell", "shell")       # the song ends in the same step: only one of them counts
     check("sync: left from outside as the song ends", r[3:], ["shown 0 " + ONE, "shown 0 flags 16 sync 0 line 1 slot 2", "shown 0 flags 0 sync 0 line 1 slot 2"])
     again("s", "t")
     r = p.go(*timed, "queue=1", "click=1090=131", "shell", "list")
@@ -254,6 +279,10 @@ def sync_mode(p):
     check("sync: Backspace takes the time back", (r[3:], p.get("s.lrc")), (["shown 0 flags 0 sync 1 line 0 slot 0", "1000 s1 0", "2000 s2 0", "2 lines, 0 timed", "shown 0 flags 128 sync 0 line 0 slot 0"], "[00:01.00]s1\n[00:02.00]s2\n"))
     r = p.go(*timed, BACK, "shell", "pos=1700", ENTER, "shell", BACK, "shell", BACK, "shell", "lyrics")
     check("sync: and again", r[-3:], ["1000 s1 0", "2000 s2 0", "2 lines, 0 timed"])
+    if os.getuid() != 0:
+        os.chmod(p.path("s.lrc"), 0o400)
+        r = p.go(*timed, L, "shell", L, "shell", "pos=1100", ENTER, "shell", BACK, "shell", "lyrics")
+        check("sync: no file could be written, and Backspace in the second round brings the first one's time back, not saved yet", r[-3:], ["1500 s1 0", "2000 s2 0", "2 lines, 1 timed"])
     p.reset()
 
 
@@ -291,6 +320,19 @@ def saving(p):
     for umask, mode in ((0o77, "0o600"), (0o22, "0o644")):
         check(f"saving: a new file with umask {umask:o}", (p.go(f"fill={p.path('n')}=5", umask=umask), oct(os.stat(p.path("n")).st_mode & 0o777)), (["write 1"], mode))
         os.remove(p.path("n"))
+    n = p.path("n")
+    check("saving: every name beside it is taken: the new file is written directly", (p.go(f"taken=100={n}", f"fill={n}=5"), p.get("n"), len(left())), (["write 1"], "xxxxx", 100))
+    p.reset()
+    check("saving: and is taken away when that fails", (p.go("full", f"taken=100={n}", f"fill={n}=5000"), p.get("n"), len(left())), (["write 0"], None, 100))
+    p.reset()
+    os.symlink("gone/far", n)
+    check("saving: a link to a file that is not there stays", (p.go(f"fill={n}=5", f"fill={n}=5=3"), os.path.islink(n), os.listdir(p.dir)), (["write 0", "write 0"], True, ["n"]))
+    p.reset()
+    for how, deny in (("", []), (" on a disk without hard links", ["deny=86"])):
+        t = p.put("t", "new"); p.put("n", "old")
+        check("saving: a file that was made meanwhile stays" + how, (p.go(*deny, f"putnew={t}={n}"), p.get("n"), p.get("t")), (["put 0"], "old", "new"))
+        os.remove(n)
+        check("saving: the new file gets its name" + how, (p.go(*deny, f"putnew={t}={n}"), p.get("n"), p.get("t")), (["put 1"], "new", None))
     node = fresh()
     check("saving: a new file in its place, and nothing beside it", (p.go(f"fill={f}=5"), p.get("f"), left(), os.stat(f).st_ino != node), (["write 1"], "xxxxx", [], True))
     long = p.path("n" * 250)
@@ -341,7 +383,46 @@ def saving(p):
     p.reset()
 
 
+def the_end(p):
+    for n in (1, 2, 15): check(f"end: signal {n} is kept back and seen once", p.go(f"signal={n}"), ["signal 0 1 0"])
+    r = subprocess.run(["nohup", p.exe, "signal=1"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    check("end: one that is ignored stays so", r.stdout.split("\n")[0], "signal 0 0 0")
+
+
+def windows(p):
+    """What only the Windows code does. The host makes a track of 2 lines, `s`."""
+    win = lambda n: "Z:" + p.path(n).replace("/", "\\")
+    left = lambda: [n for n in os.listdir(p.dir) if "tmp" in n]
+    f, old = p.path("f"), "old\n" * 100
+    check("saving: a new file", (p.go(f"fill={win('f')}=5=1"), p.get("f"), left()), (["write 1"], "xxxxx", []))
+    p.put("f", old)
+    node = os.stat(f).st_ino
+    check("saving: over another one, with a new file", (p.go(f"fill={win('f')}=5=1"), p.get("f"), left(), os.stat(f).st_ino != node), (["write 1"], "xxxxx", [], True))
+    check("saving: only a new file", (p.go(f"fill={win('f')}=6=3"), p.get("f"), left()), (["write 0"], "xxxxx", []))
+    os.link(f, p.path("twin"))
+    check("saving: both names of a file stay the same file", (p.go(f"fill={win('f')}=7=1"), p.get("f"), p.get("twin"), left()), (["write 1"], "x" * 7, "x" * 7, []))
+    p.reset(); p.put("f", old)
+    check("saving: the old file lost its name, and the new one could not get it", (p.go("lose=1", f"fill={win('f')}=5=1"), p.get("f"), left()), (["write 1"], "xxxxx", []))
+    p.reset(); p.put("f", old)
+    check("saving: nothing happened", (p.go("lose=2", f"fill={win('f')}=5=1"), p.get("f"), left()), (["write 1"], "xxxxx", []))
+    p.reset()
+    deep = "d" * (244 - len(win("")))                                      # `deep\n` fits, and the name of a file beside it does not
+    os.makedirs(p.path(deep))
+    check("saving: a new file in a folder with a long name", (p.go(f"fill={win(deep)}\\n.lrc=5=1"), p.get(deep + "/n.lrc"), os.listdir(p.path(deep))), (["write 1"], "xxxxx", ["n.lrc"]))
+    p.reset()
+    for n in (242, 248):
+        deep = "e" * (n - len(win("")))
+        p.put(deep + "/a.mp3", mp3())
+        check(f"queue: a folder whose name has {n} letters", p.go(f"scan={win(deep)}", "list"), ["0 a.mp3", "1 tracks"])
+        p.reset()
+    p.put("s.mp3", mp3()); p.put("s.lrc", "[00:01.00]a\n[00:02.00]b\n")
+    check("sync: the user does not log off after all", (p.go(f"scan={win('')}", "load", "time=0=1500", "sync", "logoff=0"), p.get("s.lrc")), (["2011 ms", "logoff"], "[00:01.00]a\n[00:02.00]b\n"))
+    check("sync: the user logs off", (p.go(f"scan={win('')}", "load", "time=0=1500", "logoff=0", "sync", "logoff=0", "logoff=1"), p.get("s.lrc")), (["2011 ms", "logoff", "logoff", "logoff"], "[00:01.50]a\n[00:02.00]b\n"))
+    p.reset()
+
+
 def auto_sync(p):
+    check("auto: the list of those that failed", p.go("fails=128", "fails=200"), ["fails 1 1 0 1", "fails 0 1 0 1"])
     m = p.put("a.mp3", mp3()); p.put("b.mp3", mp3()); p.put("b.lrc", "[00:01.00]b\n"); p.put("b.txt", "b\n")
     check("auto: nothing to do", p.go(f"scan={p.dir}", "due", "due"), ["due 0", "due 0"])
     p.put("a.txt", "a\n")
@@ -385,7 +466,7 @@ def wiring():
     """What cannot be run here: every player uses the shared functions, and the Android one touches its window under the lock."""
     s = {n: re.sub(r"//[^\n]*", "", open(os.path.join(ROOT, "src", n)).read()) for n in os.listdir(os.path.join(ROOT, "src")) if n.endswith(".kr")}
     for n in ("main.kr", "main_win.kr", "main_fat.kr"):
-        for t in ("{ ui_saved(ui, rt_save_current_lrc(rt)) }", "if ui_timing(ui) == 0 {\n            if sync_take(rt + 0x1000)", "if load64(ui + 0xA8) != 0 { rt_save_current_lrc(rt) }", "if sync_take(rt + 0x1000) != 0", "if sync_due(rt + 0x1000) != 0", "{ rt_unload_track(rt) }", "store64(rt + 0x1000, st)"):
+        for t in ("{ ui_saved(ui, rt_save_current_lrc(rt)) }", "if ui_timing(ui) == 0 {\n            if sync_take(rt + 0x1000)", "if ui_timing(ui) != 0 { rt_save_current_lrc(rt) }", "if sync_take(rt + 0x1000) != 0", "if sync_due(rt + 0x1000) != 0", "{ rt_unload_track(rt) }", "store64(rt + 0x1000, st)"):
             check(f"wiring: {n}: {t[:40]}", s[n].count(t), 1)
         check(f"wiring: {n} drops the old track first", re.search(r"fn rt_load_current_track\(u64 rt\) \{(.*?)rt_drop_lyrics\(rt\).*?(rt_read_whole_file|syscall_raw\(2)", s[n], re.S) is not None, True)
     a = s["main_android_apk.kr"]
@@ -399,7 +480,10 @@ def wiring():
     check("wiring: a line that waits for the next window is not in this one", s["whisper_sync.kr"].count("if li > cur_line { M = line_M; end_line = li }"), 1)
     for n, t, c in (("main_fat.kr", "if done != sz { rt_munmap(buf, sz + 16); return 0 }", 2), ("main_win.kr", "if done != sz { rt_munmap(buf, sz + 16); return 0 }", 1),
                     ("main_android_apk.kr", "if got != sz { rt_munmap(buf, sz + 16); return 0 }", 1), ("main.kr", "if got != sz { rt_munmap(buf, sz + 16); return 0 }", 1),
-                    ("main_fat.kr", "rt + 0x1000, stk) == 0 { atomic_store(rt + 0x1010, 0) }", 1), ("main_win.kr", "rt + 0x1000) == 0 { atomic_store(rt + 0x1010, 0) }", 1),
+                    ("main_fat.kr", "if ok == 0 { atomic_store(rt + 0x1010, 0) }", 1), ("main_win.kr", "g_sync_pair) == 0 { atomic_store(rt + 0x1010, 0) }", 1),
+                    ("main.kr", "g_sync_turn = 1 - g_sync_turn", 1), ("main.kr", "+ 65536 + g_sync_turn * 65536)", 1), ("main_fat.kr", "g_sync_turn = 1 - g_sync_turn", 1), ("main_fat.kr", "g_sync_stks + g_sync_turn * 65536)", 1),
+                    ("main.kr", "if sx_signalled() != 0 { break }", 1), ("main_fat.kr", "if sx_signalled() != 0 { break }", 1), ("main.kr", "sx_hold_signals(1)", 1), ("main_fat.kr", "sx_hold_signals(1)", 1),
+                    ("main.kr", "sx_hold_signals(0)", 1), ("main_fat.kr", "sx_hold_signals(0)", 1), ("main_fat.kr", "win_bind_ui(ui, rt, fb_bytes)", 1), ("main_win.kr", "win_bind_ui(ui, rt, fb_bytes)", 1),
                     ("main_fat.kr", "if rt_strlen(path) > 250 {", 2), ("main_win.kr", "if rt_strlen(path) > 250 {", 1), ("player_core.kr", "dmb()", 2),
                     ("main_android_apk.kr", "static u64[134] g_sync", 1), ("auto_sync.kr", "const u64 SYNC_BYTES = 1072", 1), ("win_files.kr", 'if wf_bool("MoveFileA", tmp, real, 0, 0, 0) == 0 { return 0 }', 1)):
         check(f"wiring: {n}: {t[:50]}", s[n].count(t), c)
@@ -409,8 +493,16 @@ def wiring():
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=os.environ.get("CHECK_TMP")) as tmp:
-        p = Player(tmp)
-        for part in (queue, lyrics, sync_mode, saving, auto_sync): part(p)
+        for main in ("main.kr", "main_fat.kr"):
+            which = main + ": "
+            p = Player(tmp, main)
+            for part in (queue, lyrics, sync_mode, saving, the_end, auto_sync): part(p)
+        wine = os.environ.get("WINE")
+        if not wine: print("not checked: the Windows code (WINE=wine runs it)")
+        for main in ("main_win.kr", "main_fat.kr") if wine else ():
+            which = main + " on Windows: "
+            windows(Player(tmp, main, "win_host.kr", "windows", (wine,)))
+        which = ""
     wiring()
     print(f"{passed}/{passed + failed} checks passed")
     sys.exit(failed != 0)
