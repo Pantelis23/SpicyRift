@@ -650,6 +650,80 @@ def making(tmp):
         os.chmod(keys, 0o700)
 
 
+GH = """#!/bin/sh
+echo "gh $@" >> "$LOG"
+case "$2" in
+view) echo "$DRAFT";;
+download) [ -z "$NOSUMS" ] || exit 1; while [ "$1" != --dir ]; do shift; done; printf '%s' "$SUMS" > "$2/SHA256SUMS.txt";;
+upload) cat "$5" > "$UP";;
+esac
+"""
+
+
+def publishing(tmp):
+    """tools/publish_apk.sh, with a krc and a gh that only write down how they are called, and GitHub in a folder."""
+    top = os.path.join(tmp, "pub")
+    d, fake, env = tree(top)
+    script = os.path.join(d, "tools/publish_apk.sh")
+    text = open(script).read()
+    refs = re.findall(r"^REF=(\S+)", text, re.M)
+    pin = open(os.path.join(ROOT, "assets/apk-signing.sha256")).read().strip()
+    check("publish: a fixed compiler and a fixed key", (len(refs), [bool(re.fullmatch("[0-9a-f]{40}", r)) for r in refs], bool(re.fullmatch("[0-9a-f]{64}", pin))), (1, [True], True))
+    os.makedirs(top + "/bin")
+    open(top + "/bin/gh", "w").write(GH)
+    os.chmod(top + "/bin/gh", 0o755)
+    env.update(PATH=top + "/bin:" + env["PATH"], GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", UP=top + "/up", NOSUMS="", DRAFT="true", FP=pin,
+               SUMS="aaa  spicy_player\nbbb  SpicyRift.apk\n", KRC=fake, KERNRIFT_DIR=top + "/kr", SPICYRIFT_APK_KEY=top + "/own.key", TMPDIR=top)
+    git = lambda at, *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=at, env=env, capture_output=True, text=True, check=True).stdout.strip()
+    open(top + "/own.key", "w").write("a key\n")
+    os.makedirs(top + "/kr/src")
+    open(top + "/kr/src/main.kr", "w").close()
+    for at in (top + "/kr",): git(at, "init", "-q"); git(at, "add", "."); git(at, "commit", "-qm", "x")
+    open(script, "w").write(text.replace(refs[0], git(top + "/kr", "rev-parse", "HEAD")))
+    git(top, "init", "-q", "--bare", "hub")
+    git(d, "init", "-q"); git(d, "add", "."); git(d, "commit", "-qm", "x"); git(d, "remote", "add", "origin", top + "/hub")
+    git(d, "tag", "v1"); git(d, "tag", "-a", "v2", "-m", "x"); git(d, "tag", "v3"); git(d, "push", "-q", "origin", "v1", "v2")
+
+    def run(tag="v1", **more):
+        for p in (env["LOG"], env["UP"]):
+            if os.path.exists(p): os.remove(p)
+        r = subprocess.run([script, tag], cwd=d, env=dict(env, **more), capture_output=True, text=True)
+        log = open(env["LOG"]).read() if os.path.exists(env["LOG"]) else ""
+        return r.returncode, "gh release upload" in log, "--draft=false" in log, r.stderr
+
+    for tag in ("v1", "v2"):
+        rc, up, out, err = run(tag)
+        check(f"publish: {tag}", (rc, up, out), (0, True, True))
+        if rc == 0: check(f"publish: {tag}: the sums", re.sub("[0-9a-f]{64}", "<sha>", open(env["UP"]).read()), "aaa  spicy_player\n<sha>  SpicyRift.apk\n")
+    sha = subprocess.run(["sha256sum", "SpicyRift.apk"], cwd=d, capture_output=True, text=True).stdout
+    check("publish: the sum is the APK's", open(env["UP"]).read().splitlines()[-1:], [sha.strip()])
+
+    def stops(what, word, tag="v1", **more):
+        rc, up, out, err = run(tag, **more)
+        check(f"publish: stops: {what}", (rc != 0, up, out, word in err), (True, False, False, True))
+
+    stops("no key", "no signing key", SPICYRIFT_APK_KEY="/none")
+    stops("another key", "is not the key of", FP="0" * 64)
+    stops("the tag is not on GitHub", "it is not there", tag="v3")
+    stops("no draft", "no draft release", DRAFT="false")
+    stops("the draft has no sums", "no SHA256SUMS.txt", NOSUMS="1")
+    stops("empty sums", "no SHA256SUMS.txt", SUMS="")
+    stops("sums of the APK only", "names no other file", SUMS="bbb  SpicyRift.apk\n")
+    stops("the APK is not built", "", NOAPK="1")
+    open(d + "/new", "w").close()
+    stops("a file that is not committed", "not committed")
+    os.remove(d + "/new")
+    open(top + "/kr/src/main.kr", "w").write("//")
+    stops("KernRift was changed", "has changes")
+    git(top + "/kr", "commit", "-qam", "y")
+    stops("KernRift is at another commit", "is not at")
+    git(top + "/kr", "reset", "-q", "--hard", "HEAD~1")
+    git(d, "commit", "-q", "--allow-empty", "-m", "y")
+    stops("not the commit of the tag", "not the commit of")
+    git(d, "tag", "-f", "v1")
+    stops("the tag is another commit on GitHub", "another commit on GitHub")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=os.environ.get("CHECK_TMP")) as tmp:
         for main in ("main.kr", "main_fat.kr"):
@@ -663,6 +737,6 @@ if __name__ == "__main__":
             windows(Player(tmp, main, "win_host.kr", "windows", (wine,)))
         which = ""
     wiring()
-    with tempfile.TemporaryDirectory(dir=os.environ.get("CHECK_TMP")) as tmp: making(tmp)
+    with tempfile.TemporaryDirectory(dir=os.environ.get("CHECK_TMP")) as tmp: making(tmp); publishing(tmp)
     print(f"{passed}/{passed + failed} checks passed")
     sys.exit(failed != 0)

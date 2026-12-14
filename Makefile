@@ -9,8 +9,9 @@ SRCS    := $(wildcard src/*.kr)
 # of the app. Losing it means that nobody can. Without that file krc signs with its own key of this computer; a file that is
 # named here and is not there is an error.
 SPICYRIFT_APK_KEY ?= keys/spicyrift.key
+KERNRIFT_DIR ?= ../KernRift
 
-.PHONY: all win fat apk clean run check install-desktop FORCE
+.PHONY: all win fat apk publish-apk clean run check install-desktop FORCE
 
 all: $(TARGET)
 
@@ -56,6 +57,9 @@ $(APK_OUT): FORCE $(SRCS) assets/icon.png
 	{ set +x; } 2>/dev/null; \
 	if [ -z "$$key" ]; then \
 		echo "note: no keys/spicyrift.key: signed with krc's own key of this computer. This APK does not install over the published SpicyRift."; fi
+
+publish-apk:
+	KRC="$(KRC)" KERNRIFT_DIR="$(KERNRIFT_DIR)" SPICYRIFT_APK_KEY="$(SPICYRIFT_APK_KEY)" tools/publish_apk.sh "$(TAG)"
 
 check:
 	KRC="$(KRC)" WINE="$(WINE)" python3 tests/run_checks.py
