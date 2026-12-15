@@ -33,7 +33,7 @@ gh release download "$TAG" --pattern SHA256SUMS.txt --dir "$T" || die "the draft
 [ "$("$T/krc" --apk-key-info="$KEY")" = "$(cat assets/apk-signing.sha256)" ] || die "$KEY is not the key of assets/apk-signing.sha256"
 make apk KRC="$T/krc" SPICYRIFT_APK_KEY="$KEY"
 
-grep -v ' SpicyRift\.apk$' "$T/SHA256SUMS.txt" > "$T/sums" || die "SHA256SUMS.txt names no other file"
+grep -v ' [ *]SpicyRift\.apk$' "$T/SHA256SUMS.txt" > "$T/sums" || die "SHA256SUMS.txt names no other file"
 sha256sum SpicyRift.apk >> "$T/sums"
 mv "$T/sums" "$T/SHA256SUMS.txt"
 gh release upload "$TAG" SpicyRift.apk "$T/SHA256SUMS.txt" --clobber

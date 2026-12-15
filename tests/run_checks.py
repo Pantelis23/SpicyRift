@@ -623,7 +623,7 @@ def making(tmp):
         r = subprocess.run(["make", "-s", "apk", "KRC=" + fake, *args], cwd=d, env=dict(env, **more), capture_output=True, text=True)
         log = open(env["LOG"]).read() if os.path.exists(env["LOG"]) else ""
         return (r.returncode, re.findall(r"--apk-key=(\S*)", log) if "--emit=apk" in log else None, os.path.exists(apk) and open(apk).read() == "an APK\n",
-                "note: no keys/spicyrift.key: signed with krc's own key" in r.stdout, "error:" in r.stdout)
+                "note: no keys/spicyrift.key: signed with krc's own key" in r.stdout and "note: do not uninstall SpicyRift for it" in r.stdout, "error:" in r.stdout)
 
     stop, plain = (2, None, False, False, True), (0, [], True, True, False)
     check("make: no key: krc's own, and a note", run(), plain)
@@ -633,6 +633,9 @@ def making(tmp):
     check("make: a key that was named and is not there", (run("SPICYRIFT_APK_KEY=/none.key"), run(SPICYRIFT_APK_KEY="/none.key"), run("SPICYRIFT_APK_KEY=keys/spicyrift.key")), (stop,) * 3)
     check("make: an empty name", (run("SPICYRIFT_APK_KEY="), run(SPICYRIFT_APK_KEY="")), (stop, stop))
     check("make: one that is there", run("SPICYRIFT_APK_KEY=" + own, V="2.11.0"), (0, [own], True, False, False))
+    odd = os.path.join(top, "it's.key")
+    shutil.copy(own, odd)
+    check("make: an apostrophe in the key's path", run("SPICYRIFT_APK_KEY=" + odd), (0, [odd], True, False, False))
     check("make: krc fails: no APK is left, nor an older one", (run(NOAPK="1")[:3], os.path.exists(apk)), ((2, [], False), False))
     os.makedirs(keys)
     check("make: an empty keys folder", run(), plain)
@@ -673,7 +676,7 @@ def publishing(tmp):
     open(top + "/bin/gh", "w").write(GH)
     os.chmod(top + "/bin/gh", 0o755)
     env.update(PATH=top + "/bin:" + env["PATH"], GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", UP=top + "/up", NOSUMS="", DRAFT="true", FP=pin,
-               SUMS="aaa  spicy_player\nbbb  SpicyRift.apk\n", KRC=fake, KERNRIFT_DIR=top + "/kr", SPICYRIFT_APK_KEY=top + "/own.key", TMPDIR=top)
+               SUMS="aaa  spicy_player\nbbb  SpicyRift.apk\nccc *SpicyRift.apk\n", KRC=fake, KERNRIFT_DIR=top + "/kr", SPICYRIFT_APK_KEY=top + "/own.key", TMPDIR=top)
     git = lambda at, *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=at, env=env, capture_output=True, text=True, check=True).stdout.strip()
     open(top + "/own.key", "w").write("a key\n")
     os.makedirs(top + "/kr/src")
@@ -708,7 +711,7 @@ def publishing(tmp):
     stops("no draft", "no draft release", DRAFT="false")
     stops("the draft has no sums", "no SHA256SUMS.txt", NOSUMS="1")
     stops("empty sums", "no SHA256SUMS.txt", SUMS="")
-    stops("sums of the APK only", "names no other file", SUMS="bbb  SpicyRift.apk\n")
+    stops("sums of the APK only", "names no other file", SUMS="bbb  SpicyRift.apk\nccc *SpicyRift.apk\n")
     stops("the APK is not built", "", NOAPK="1")
     open(d + "/new", "w").close()
     stops("a file that is not committed", "not committed")

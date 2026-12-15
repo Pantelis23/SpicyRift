@@ -32,7 +32,7 @@ apk: $(APK_OUT)
 
 # Always built: make cannot see that SPICYRIFT_APK_KEY names another key than the last time
 $(APK_OUT): FORCE $(SRCS) assets/icon.png
-	@key='$(SPICYRIFT_APK_KEY)'; \
+	@key="$(SPICYRIFT_APK_KEY)"; \
 	if [ ! -f "$$key" ]; then \
 		if [ '$(origin SPICYRIFT_APK_KEY)' != file ] || [ -e "$$key" ] || [ -L "$$key" ]; then \
 			echo "error: no signing key $$key"; exit 1; fi; \
@@ -56,7 +56,8 @@ $(APK_OUT): FORCE $(SRCS) assets/icon.png
 		src/main_android_apk.kr -o $(APK_OUT) || exit 1; \
 	{ set +x; } 2>/dev/null; \
 	if [ -z "$$key" ]; then \
-		echo "note: no keys/spicyrift.key: signed with krc's own key of this computer. This APK does not install over the published SpicyRift."; fi
+		echo "note: no keys/spicyrift.key: signed with krc's own key of this computer. This APK does not install over the published SpicyRift."; \
+		echo "note: do not uninstall SpicyRift for it."; fi
 
 publish-apk:
 	KRC="$(KRC)" KERNRIFT_DIR="$(KERNRIFT_DIR)" SPICYRIFT_APK_KEY="$(SPICYRIFT_APK_KEY)" tools/publish_apk.sh "$(TAG)"
