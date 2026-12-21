@@ -2,7 +2,7 @@
 
 All notable changes to **SpicyRift** are documented in this file.
 
-## [Unreleased]
+## [0.4.1] - 2026-12-21
 
 ### Changed
 - `make apk` works without `keys/spicyrift.key`: it signs with krc's own key of this computer, and says that such an APK does not install over the published one. A key file that was named and is not there stays an error.
